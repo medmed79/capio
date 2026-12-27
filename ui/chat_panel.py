@@ -221,9 +221,10 @@ class ChatPanel(QWidget):
         self._speech_paused = False
         self._speech_rate = self._configured_speech_rate(
             self._settings_provider())
-        # Same yellow as the translation popup's spoken-word highlight, so
-        # the moving word is equally visible here on the dark panel.
-        self._speech_highlight_background = QColor("#fff176")
+        # Translucent yellow wash (like a highlighter / Photoshop multiply
+        # layer): the word's own glyph colors stay on top and readable on
+        # both light and dark themes, instead of an opaque fill hiding them.
+        self._speech_highlight_background = QColor(255, 241, 118, 165)
         self._speech_highlight_foreground = QColor("#222831")
 
         self.setObjectName("standaloneChatPanel")
@@ -668,7 +669,9 @@ class ChatPanel(QWidget):
         selection.cursor = cursor
         text_format = QTextCharFormat()
         text_format.setBackground(self._speech_highlight_background)
-        text_format.setForeground(self._speech_highlight_foreground)
+        # No foreground override: glyphs keep their own colors over the
+        # translucent wash, so light text stays readable on dark themes
+        # and colored spans (links/code) keep their color.
         selection.format = text_format
         self.transcript.setExtraSelections([selection])
         target_rect = self.transcript.cursorRect(cursor)
@@ -706,10 +709,10 @@ class ChatPanel(QWidget):
         self.context_notice.hide()
 
     def apply_theme(self, colors: dict[str, str]) -> None:
-        # Speech highlight stays the popup's yellow in every theme (the
-        # theme selection color was too close to the panel background to
-        # see while reading); text-selection colors below still track it.
-        self._speech_highlight_background = QColor("#fff176")
+        # Speech highlight stays the translucent yellow wash in every theme
+        # (the theme selection color was too close to the panel background
+        # to see while reading); text-selection colors below still track it.
+        self._speech_highlight_background = QColor(255, 241, 118, 165)
         self._speech_highlight_foreground = QColor("#222831")
         selection_text = (
             "#222831" if QColor(colors["selection"]).lightness() >= 128
@@ -1747,7 +1750,9 @@ class ChatPanel(QWidget):
         selection.cursor = cursor
         text_format = QTextCharFormat()
         text_format.setBackground(self._speech_highlight_background)
-        text_format.setForeground(self._speech_highlight_foreground)
+        # No foreground override: glyphs keep their own colors over the
+        # translucent wash, so light text stays readable on dark themes
+        # and colored spans (links/code) keep their color.
         selection.format = text_format
         self.transcript.setExtraSelections([selection])
         target_rect = self.transcript.cursorRect(cursor)

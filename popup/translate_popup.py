@@ -4093,7 +4093,7 @@ class TranslatePopup(QDialog):
             selection = QTextEdit.ExtraSelection()
             selection.cursor = cursor
             text_format = QTextCharFormat()
-            text_format.setBackground(QColor("#B3E5FC"))
+            text_format.setBackground(QColor(255, 241, 118, 165))
             selection.format = text_format
             self.chat_transcript.setExtraSelections([selection])
             self.result.setExtraSelections([])
@@ -4151,7 +4151,10 @@ class TranslatePopup(QDialog):
         selection = QTextEdit.ExtraSelection()
         selection.cursor = cursor
         text_format = QTextCharFormat()
-        text_format.setBackground(QColor("#fff176"))
+        # Translucent yellow wash (highlighter/multiply style): glyphs
+        # keep their own colors on top instead of sitting under an opaque
+        # fill, readable on light and dark popup surfaces alike.
+        text_format.setBackground(QColor(255, 241, 118, 165))
         selection.format = text_format
         self.result.setExtraSelections([selection])
         self._keep_speech_highlight_visible(cursor)
