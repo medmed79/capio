@@ -456,7 +456,7 @@ class TranslatePopup(QDialog):
     speechStarted = Signal()
     # Word range (speech-text offsets) currently highlighted during a read,
     # so the main window can mirror it onto the chat transcript.
-    speechHighlightChanged = Signal(int, int)
+    speechHighlightChanged = Signal(int, int, str)
     explanationRequested = Signal(str, str)
 
     def __init__(self, settings: dict, source_text: str | None = None,
@@ -4141,7 +4141,11 @@ class TranslatePopup(QDialog):
         # renders the same markdown, so its plain text aligns 1:1 with this
         # document, while speech offsets diverge whenever the speech plan
         # transforms the text (latin-only Arabic reads, glossary pairs).
-        self.speechHighlightChanged.emit(doc_start, doc_end)
+        # Carry the word itself: chat/popup renderings can differ in
+        # length before it (math typesetting, code fences), so offsets
+        # alone drift -- the word text anchors the mirrored highlight.
+        self.speechHighlightChanged.emit(
+            doc_start, doc_end, source_text[doc_start:doc_end])
         cursor = self.result.textCursor()
         cursor.setPosition(python_to_qt_position(source_text, doc_start))
         cursor.setPosition(

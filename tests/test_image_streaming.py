@@ -282,7 +282,10 @@ class TestImageStreamingFlow(unittest.TestCase):
         self.assertEqual(
             translate.call_args.kwargs["source_language"], "en")
         self.assertIn("يوضح المثال الموسيقي", result)
-        self.assertIn("G Clef | F Clef", result)
+        # Music examples collapse to a light visual marker, not their
+        # detailed notation (which TTS skips and readers rarely need).
+        self.assertIn("♪ ♪ ♪", result)
+        self.assertNotIn("G Clef", result)
         self.assertIn("```music", result)
         self.assertNotIn("\\", result)
         self.assertEqual(

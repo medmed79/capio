@@ -654,7 +654,8 @@ class ChatPanel(QWidget):
         self._routed_speech_text = "\n".join(
             self._speech_block_text(b) for b in collected)
 
-    def highlight_routed_speech_range(self, start: int, end: int) -> None:
+    def highlight_routed_speech_range(
+            self, start: int, end: int, word: str = "") -> None:
         """Mirror the popup's spoken-word highlight onto the translation."""
         if self._routed_speech_document_start is None or not self._routed_speech_text:
             return
@@ -663,6 +664,19 @@ class ChatPanel(QWidget):
         text = self._routed_speech_text
         start = max(0, min(int(start), len(text)))
         end = max(start, min(int(end), len(text)))
+        if word:
+            # Anchor on the word itself: chat and popup renderings differ
+            # in length around math/code, so raw offsets drift after the
+            # first example. Pick the occurrence nearest the expected
+            # offset (highlights arrive monotonically while reading).
+            occurrences = []
+            index = text.find(word)
+            while index != -1:
+                occurrences.append(index)
+                index = text.find(word, index + 1)
+            if occurrences:
+                start = min(occurrences, key=lambda pos: abs(pos - start))
+                end = start + len(word)
         cursor = QTextCursor(self.transcript.document())
         cursor.setPosition(
             self._routed_speech_document_start

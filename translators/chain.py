@@ -752,6 +752,13 @@ def _prepare_translation(text: str) -> str:
     """
     text = normalize_latex_output(
         text, preserve_math=True).translate(_WESTERN_DIGITS)
+    # Examples are visual landmarks, not reading matter: collapse every
+    # fenced music block to a single quiet marker line. The full notation
+    # stays out of the display (it was dozens of code lines the models
+    # cannot even read as notes), the fence keeps it silent in speech,
+    # and the marker shows where an example sits in the page structure.
+    text = _MUSIC_FENCE.sub(
+        lambda match: match.group(1) + "♪ ♪ ♪\n" + match.group(3), text)
     parts = re.split(
         r"(```.*?```)",
         text,

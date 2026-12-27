@@ -3146,8 +3146,8 @@ class MainWindow(QMainWindow):
             lambda source_popup=popup:
                 self._stop_other_speech(source_popup))
         popup.speechHighlightChanged.connect(
-            lambda start, end, source_popup=popup:
-                self._highlight_chat_translation(source_popup, start, end))
+            lambda start, end, word="", source_popup=popup:
+                self._highlight_chat_translation(source_popup, start, end, word))
         popup.speechFinished.connect(
             lambda _error="", source_popup=popup:
                 self._clear_chat_highlight(source_popup))
@@ -3705,11 +3705,12 @@ class MainWindow(QMainWindow):
         text = getattr(popup, "_translation_text", "").strip()
         return bool(text and text == getattr(panel, "_translation_context", "").strip())
 
-    def _highlight_chat_translation(self, popup, start: int, end: int) -> None:
+    def _highlight_chat_translation(
+            self, popup, start: int, end: int, word: str = "") -> None:
         if not self._chat_highlight_popup_matches(popup):
             return
         if self._chat_panel is not None:
-            self._chat_panel.highlight_routed_speech_range(start, end)
+            self._chat_panel.highlight_routed_speech_range(start, end, word)
 
     def _clear_chat_highlight(self, popup) -> None:
         if not self._chat_highlight_popup_matches(popup):
