@@ -192,6 +192,9 @@ class ChatPanel(QWidget):
             self._chat_font_size = 12.0
         self._chat_font_size = min(30.0, max(8.0, self._chat_font_size))
         self._speech_worker: SpeechWorker | None = None
+        # Set by the reader window: invoked when this panel (re)starts
+        # playback so popup/successive voices stop instead of overlapping.
+        self._speech_started_callback = None
         self._speech_stream_server: AudioStreamServer | None = None
         self._speech_playing_stream = False
         self._speech_stream_end_pending = False
@@ -1289,6 +1292,8 @@ class ChatPanel(QWidget):
                 if source_start <= start < source_end:
                     path = self._speech_paths.get(self._speech_index)
                     if path is not None:
+                        if self._speech_started_callback is not None:
+                            self._speech_started_callback()
                         self._speech_paused = False
                         self._sync_speech_controls()
                         self._highlight_speech_range(source_start, source_end)
@@ -1299,6 +1304,8 @@ class ChatPanel(QWidget):
                             self._player.play()
                         return
         self._stop_speech()
+        if self._speech_started_callback is not None:
+            self._speech_started_callback()
         self._speech_text = speech_text
         self._speech_document_start = document_start
         self._speech_message_start = marker_position

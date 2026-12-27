@@ -451,6 +451,9 @@ class TranslatePopup(QDialog):
     translationReady = Signal()
     translationFailed = Signal(str)
     speechFinished = Signal(str)
+    # Fires when this popup actually starts audible playback, so the main
+    # window can stop any other voice (chat panel / another popup).
+    speechStarted = Signal()
     explanationRequested = Signal(str, str)
 
     def __init__(self, settings: dict, source_text: str | None = None,
@@ -3678,6 +3681,7 @@ class TranslatePopup(QDialog):
             and self._speech_text_override is None
             and self._try_play_cached_full_text(text)
         ):
+            self.speechStarted.emit()
             return
         if self._wait_for_page_speech_prefetch(text, start_offset):
             return
@@ -3743,6 +3747,7 @@ class TranslatePopup(QDialog):
         self._speech_worker.failed.connect(self._on_speech_failed)
         self._speech_worker.finished.connect(self._on_speech_worker_finished)
         self._speech_worker.start()
+        self.speechStarted.emit()
         if self._pending_highlight is not None:
             # Restarting from a clicked word wipes the measured boundaries;
             # keep that word lit until the new synthesis reports its own.

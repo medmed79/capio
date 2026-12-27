@@ -693,6 +693,21 @@ class _ChatDockWidget(QDockWidget):
         )
 
 
+def _next_page_prefetch_enabled(settings, automatic_popup) -> bool:
+    """Whether to prepare the next page while the current one is read.
+
+    Preparing the next page is part of successive reading itself -- an
+    audiobook that stalls for a fresh translation between pages is not
+    successive -- so an active successive session always prefetches,
+    whether or not the separate Settings option was ticked. That option
+    governs nothing outside successive reading (its only use).
+    """
+    return bool(
+        settings.get("prefetch_next_page_translation", False)
+        or automatic_popup is not None
+    )
+
+
 class MainWindow(QMainWindow):
     ocrWarmed = Signal(bool)
 
@@ -2576,7 +2591,8 @@ class MainWindow(QMainWindow):
         # manual pause/click position or chat answer on the previous page.
         popup._speech_text_override = None
         popup._request_speech(0, trigger="successive-reading")
-        if self.settings.get("prefetch_next_page_translation", False):
+        if _next_page_prefetch_enabled(
+                self.settings, self._automatic_page_reading_popup):
             book = self._automatic_page_reading_book
             page_no = self._automatic_page_reading_page
             if book is not None and page_no is not None:
@@ -2593,7 +2609,8 @@ class MainWindow(QMainWindow):
             book is not self._automatic_page_reading_book
             or popup is not self._automatic_page_reading_popup
             or page_no != self._automatic_page_reading_page
-            or not self.settings.get("prefetch_next_page_translation", False)
+            or not _next_page_prefetch_enabled(
+                self.settings, self._automatic_page_reading_popup)
         ):
             self._automatic_page_prefetch_scheduled = None
             return
@@ -2610,7 +2627,8 @@ class MainWindow(QMainWindow):
         page_no: int | None,
     ) -> None:
         if (
-            not self.settings.get("prefetch_next_page_translation", False)
+            not _next_page_prefetch_enabled(
+                self.settings, self._automatic_page_reading_popup)
             or book is None
             or page_no is None
             or book is not self._automatic_page_reading_book
@@ -2735,7 +2753,8 @@ class MainWindow(QMainWindow):
         book, page_no, source_text = metadata
         self._automatic_page_prefetch_worker = None
         if (
-            not self.settings.get("prefetch_next_page_translation", False)
+            not _next_page_prefetch_enabled(
+                self.settings, self._automatic_page_reading_popup)
             or book is not self._automatic_page_reading_book
             or self._automatic_page_reading_page is None
             or (
@@ -2877,6 +2896,29 @@ class MainWindow(QMainWindow):
         if popup is self._automatic_page_reading_popup:
             self._stop_automatic_page_reading()
             self._flash_info(f"Automatic page reading stopped: {error}")
+
+    def _stop_other_speech(self, except_popup=None) -> None:
+        """Enforce a single audible voice across popups and the chat panel.
+
+        Starting speech anywhere (popup read-aloud, successive reading, or
+        a click / Read-aloud in the chat panel) stops every other voice --
+        including stopping successive page reading itself when the user
+        takes over in chat, so it cannot restart or advance in the
+        background behind the sound the user just asked for.
+        """
+        automatic = self._automatic_page_reading_popup
+        if automatic is not None and automatic is not except_popup:
+            self._stop_automatic_page_reading()
+        for popup in list(getattr(self, "popups", [])):
+            if popup is except_popup:
+                continue
+            try:
+                if getattr(popup, "_speech_active", False):
+                    popup._toggle_speech()
+            except RuntimeError:
+                continue  # popup C++ object already deleted
+        if except_popup is not None and self._chat_panel is not None:
+            self._chat_panel.stop_speech()
 
     def _stop_automatic_page_reading(self) -> None:
         popup = self._automatic_page_reading_popup
@@ -3068,6 +3110,9 @@ class MainWindow(QMainWindow):
             lambda error, source_popup=popup:
                 self._on_automatic_page_speech_finished(
                     source_popup, error))
+        popup.speechStarted.connect(
+            lambda source_popup=popup:
+                self._stop_other_speech(source_popup))
         if book is not None and page_no is not None:
             popup.set_page_navigation(page_no, book.page_count())
             popup.pageNavigationRequested.connect(
@@ -3204,8 +3249,8 @@ class MainWindow(QMainWindow):
             delayed_prefetch_active = (
                 self._automatic_page_prefetch_timer.isActive()
                 and self._automatic_page_prefetch_scheduled is not None
-                and self.settings.get(
-                    "prefetch_next_page_translation", False)
+                and _next_page_prefetch_enabled(
+                self.settings, self._automatic_page_reading_popup)
             )
             if not delayed_prefetch_active:
                 self._cancel_automatic_page_prefetch()
@@ -3217,8 +3262,8 @@ class MainWindow(QMainWindow):
                     self._translate_automatic_page(
                         book, popup, waiting_page)
                 elif (
-                    self.settings.get(
-                        "prefetch_next_page_translation", False)
+                    _next_page_prefetch_enabled(
+                self.settings, self._automatic_page_reading_popup)
                     and self._automatic_page_waiting_for_speech
                     and book is not None
                     and popup is not None
@@ -3647,6 +3692,10 @@ class MainWindow(QMainWindow):
             dock.setTitleBarWidget(self._chat_title_bar)
             from ui.chat_panel import ChatPanel
             self._chat_panel = ChatPanel(lambda: self.settings, dock)
+            # A click / Read-aloud here takes over the audio: stop any popup
+            # voice (and successive reading) instead of mixing two voices.
+            self._chat_panel._speech_started_callback = (
+                lambda: self._stop_other_speech(None))
             self._chat_panel.transcript.refreshRequested.connect(
                 self._refresh_application)
             self._chat_panel.transcript.reopenRequested.connect(
