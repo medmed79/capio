@@ -4126,13 +4126,17 @@ class TranslatePopup(QDialog):
         if self._speech_last_highlight == marker:
             return
         self._speech_last_highlight = marker
-        self.speechHighlightChanged.emit(start, end)
         source_text = self.result.toPlainText()
         segments = self._doc_speech_segments()
         doc_start = _map_speech_offset_to_doc(segments, start)
         doc_end = _map_speech_offset_to_doc(segments, end, is_end=True)
         doc_start = max(0, min(doc_start, len(source_text)))
         doc_end = max(doc_start, min(doc_end, len(source_text)))
+        # Forward DOCUMENT offsets, not speech offsets: the chat transcript
+        # renders the same markdown, so its plain text aligns 1:1 with this
+        # document, while speech offsets diverge whenever the speech plan
+        # transforms the text (latin-only Arabic reads, glossary pairs).
+        self.speechHighlightChanged.emit(doc_start, doc_end)
         cursor = self.result.textCursor()
         cursor.setPosition(python_to_qt_position(source_text, doc_start))
         cursor.setPosition(
@@ -4429,7 +4433,11 @@ class TranslatePopup(QDialog):
     def _recover_speech_playback(self, reason: str) -> None:
         if not self._speech_active:
             return
-        if self._speech_recovery_attempts >= 1:
+        # A single streamed read can be cut mid-text by a transient Edge
+        # disconnect/stall; one recovery attempt was not enough -- the read
+        # just died (and successive reading with it). Resume from the
+        # current offset up to three times before giving up.
+        if self._speech_recovery_attempts >= 3:
             self._finish_speech(reason)
             return
         self._speech_recovery_attempts += 1

@@ -419,7 +419,7 @@ class TestHandOffKeepsHighlight(unittest.TestCase):
         self.assertEqual(popup._speech_boundaries[0], [(0, 10_000, 0, 1)])
         update.assert_called_once_with()
 
-    def test_playback_recovery_restarts_at_the_current_word_once(self):
+    def test_playback_recovery_restarts_at_the_current_word_thrice(self):
         popup = self._popup("first second third")
         popup._speech_active = True
         popup._speech_index = 0
@@ -438,6 +438,15 @@ class TestHandOffKeepsHighlight(unittest.TestCase):
             popup._recover_speech_playback("temporary playback failure")
             begin.assert_called_once_with(6)
             self.assertEqual(popup._speech_recovery_attempts, 1)
+
+            # Transient cuts mid-text resume again instead of dying at the
+            # first failure; only the fourth failure gives up.
+            popup._recover_speech_playback("playback failed again")
+            self.assertEqual(popup._speech_recovery_attempts, 2)
+            popup._recover_speech_playback("playback failed a third time")
+            self.assertEqual(popup._speech_recovery_attempts, 3)
+            self.assertEqual(begin.call_count, 3)
+            finish.assert_not_called()
 
             popup._recover_speech_playback("playback failed again")
             finish.assert_called_once_with("playback failed again")

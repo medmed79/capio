@@ -208,6 +208,7 @@ class ChatPanel(QWidget):
         self._speech_error: str | None = None
         self._speech_stream_recovered = False
         self._speech_stream_failed = False
+        self._speech_stream_recovery_attempts = 0
         self._speech_paths: dict[int, str] = {}
         self._speech_boundaries: dict[int, list[tuple[int, int, int, int]]] = {}
         self._speech_index = 0
@@ -1299,7 +1300,10 @@ class ChatPanel(QWidget):
 
     def _start_speech_from_position(
         self, position: int, *, whole_message: bool = False,
+        resume: bool = False,
     ) -> None:
+        if not resume:
+            self._speech_stream_recovery_attempts = 0
         settings = dict(self._settings_provider())
         self.refresh_speech_settings()
         engine = str(settings.get("speech_engine", "edge"))
@@ -1772,6 +1776,20 @@ class ChatPanel(QWidget):
         else:
             self._recover_speech_stream()
 
+    def _current_speech_offset(self) -> int:
+        """Speech-text offset of the word currently being read."""
+        position_ticks = self._player.position() * 10_000
+        boundaries = self._speech_boundaries.get(self._speech_index, [])
+        next_start: int | None = None
+        for start, duration, source_start, _ in boundaries:
+            if start <= position_ticks < start + duration:
+                return source_start
+            if start > position_ticks:
+                next_start = source_start
+                break
+        return (next_start if next_start is not None else
+                boundaries[-1][2] if boundaries else 0)
+
     def _recover_speech_stream(self) -> None:
         path = self._speech_paths.get(self._speech_index)
         if path is not None and not self._speech_stream_recovered:
@@ -1780,6 +1798,16 @@ class ChatPanel(QWidget):
                 path, max(self._player.position(), self._speech_last_position_ms))
         elif self._speech_worker is not None and self._speech_worker.isRunning():
             self._speech_stream_end_pending = True
+        elif (self._speech_document_start is not None
+                and self._speech_stream_recovery_attempts < 3
+                and self._current_speech_offset() < len(self._speech_text)):
+            # Stream cut before the segment file existed: resume synthesis
+            # from the current word instead of dying mid-text. Bounded, so
+            # a permanently broken stream still ends instead of looping.
+            self._speech_stream_recovery_attempts += 1
+            doc_position = self._speech_document_start + python_to_qt_position(
+                self._speech_text, self._current_speech_offset())
+            self._start_speech_from_position(doc_position, resume=True)
         else:
             self.context_notice.setText("Read aloud playback failed: audio stream interrupted.")
             self.context_notice.show()

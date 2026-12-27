@@ -2570,6 +2570,7 @@ class MainWindow(QMainWindow):
                 "is not available.")
             return
         self._automatic_page_waiting_for_speech = True
+        self._automatic_page_speech_retries = 0
         logging.info(
             "Successive reading: page %s translated, starting speech",
             self._automatic_page_reading_page)
@@ -2864,6 +2865,20 @@ class MainWindow(QMainWindow):
         self._automatic_page_waiting_for_speech = False
         if error:
             page_no = self._automatic_page_reading_page
+            # A transient speech failure mid-page (stream cut, stall) must
+            # not kill the whole successive session: restart this page's
+            # read a couple of times first, and only stop if it keeps
+            # failing on the same page.
+            retries = getattr(self, "_automatic_page_speech_retries", 0)
+            if retries < 2 and page_no is not None:
+                self._automatic_page_speech_retries = retries + 1
+                logging.info(
+                    "Successive reading: speech failed on page %s (%r); "
+                    "retrying the page (%s/2)", page_no, error, retries + 1)
+                self._automatic_page_waiting_for_speech = True
+                popup._request_speech(0, trigger="successive-reading")
+                return
+            self._automatic_page_speech_retries = 0
             self._stop_automatic_page_reading()
             self._flash_info(
                 f"Automatic page reading stopped on page "

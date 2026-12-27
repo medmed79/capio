@@ -186,7 +186,15 @@ class SuccessiveReadingTests(unittest.TestCase):
         self.assertTrue(host._automatic_page_reading_at_end)
         host._translate_automatic_page.assert_not_called()
         host = self.host(popup)
+        # A transient speech failure retries the same page twice before the
+        # session stops; errors never advance to the next page.
         host._on_automatic_page_speech_finished("network error")
+        host._stop_automatic_page_reading.assert_not_called()
+        popup._request_speech.assert_called_once_with(
+            0, trigger="successive-reading")
+        host._on_automatic_page_speech_finished("network error again")
+        host._stop_automatic_page_reading.assert_not_called()
+        host._on_automatic_page_speech_finished("network error still")
         host._stop_automatic_page_reading.assert_called_once()
         host._translate_automatic_page.assert_not_called()
 
