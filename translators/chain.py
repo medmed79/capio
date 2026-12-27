@@ -181,6 +181,15 @@ _MUSIC_FENCE = re.compile(
     r"(```music[^\n]*\n)(.*?)(```)",
     re.IGNORECASE | re.DOTALL,
 )
+# Inline \begin{music}...\end{music} in prose (not fenced): without this it
+# is flattened by the inline latex pass into one glued token
+# ("beginmusicnewmsigsetclef1...") that both windows would display as
+# gibberish and TTS would try to read. Fencing it keeps the example visible
+# as a code block and silent in speech, matching fenced model output.
+_INLINE_MUSIC_ENV = re.compile(
+    r"\\begin\{\s*(music\w*)\s*\}(.*?)\\end\{\s*\1\s*\}",
+    re.IGNORECASE | re.DOTALL,
+)
 _CODE_FENCE = re.compile(r"```([^\n`]*)\n.*?```", re.DOTALL)
 _FRAGMENTED_MUSIC_MIN_ROWS = 12
 _MATH_DELIMITED = re.compile(r"(?<!\\)\$+[^$\n]*[=<>^_][^$\n]*\$+")
@@ -664,6 +673,17 @@ def normalize_latex_output(text: str, *, preserve_math: bool = False) -> str:
         text,
         flags=re.IGNORECASE,
     )
+
+    def render_inline_music_env(match: re.Match[str]) -> str:
+        body = match.group(2)
+        body = re.sub(r"\\\\(?:\[[^\]]*\])?", "\n", body)
+        # Inline source usually has no spaces between commands; put each
+        # command on its own line so the fenced example stays readable.
+        body = re.sub(r"\\(?=[A-Za-z])", "\n\\\\", body)
+        lines = [line.strip() for line in body.splitlines() if line.strip()]
+        return "\n\n```music\n" + "\n".join(lines) + "\n```\n\n"
+
+    text = _INLINE_MUSIC_ENV.sub(render_inline_music_env, text)
     if preserve_math:
         text = _preserve_math_dollars(text)
     else:
