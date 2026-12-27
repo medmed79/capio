@@ -55,6 +55,7 @@ from popup.speech_worker import (
     speech_missing_message,
     speech_start_offset,
     speech_word_span,
+    split_highlight_ranges,
 )
 
 log = logging.getLogger("harmony_translator.chat")
@@ -191,7 +192,9 @@ class ChatPanel(QWidget):
         # popup's word highlight while successive reading speaks it.
         self._routed_speech_text = ""
         self._routed_speech_document_start: int | None = None
+        self._routed_excluded_ranges: list[tuple[int, int]] = []
         self._routed_highlight_cursor = 0
+        self._speech_excluded_ranges: list[tuple[int, int]] = []
         self._theme_colors: dict[str, str] | None = None
         try:
             self._chat_font_size = float(
@@ -458,6 +461,7 @@ class ChatPanel(QWidget):
         self._routed_message_indexes.clear()
         self._routed_speech_text = ""
         self._routed_speech_document_start = None
+        self._routed_excluded_ranges = []
         self._translation_entry_index = None
 
     def _append_routed(
@@ -474,6 +478,7 @@ class ChatPanel(QWidget):
         self._forget_routed_translations()
         self._routed_speech_text = ""
         self._routed_speech_document_start = None
+        self._routed_excluded_ranges = []
         self._stop_speech()
         source = source_text.strip()
         if source:
@@ -641,6 +646,7 @@ class ChatPanel(QWidget):
         """
         self._routed_speech_text = ""
         self._routed_speech_document_start = None
+        self._routed_excluded_ranges = []
         blocks = self._transcript_blocks(self.transcript.document())
         plain = [
             segment for segment in self._document_segments(blocks)
@@ -653,8 +659,85 @@ class ChatPanel(QWidget):
         self._routed_highlight_cursor = 0
         # Same-length blanking as _speech_block_text: routed prefetch and
         # highlight offsets see code blocks as spaces, like the popup.
-        self._routed_speech_text = "\n".join(
-            self._speech_block_text(b) for b in collected)
+        speech_texts = []
+        excluded_locals = []
+        for block in collected:
+            text, excluded = self._speech_block_info(block)
+            speech_texts.append(text)
+            excluded_locals.append(excluded)
+        self._routed_speech_text = "\n".join(speech_texts)
+        self._routed_excluded_ranges = self._speech_excluded_offsets(
+            speech_texts, excluded_locals, 0, len(speech_texts) - 1,
+            0, len(self._routed_speech_text))
+
+    @staticmethod
+    def _anchored_search_pattern(needle: str) -> re.Pattern:
+        prefix = r"(?<!\w)" if re.match(r"\w", needle) else ""
+        suffix = r"(?!\w)" if re.search(r"\w$", needle) else ""
+        return re.compile(prefix + re.escape(needle) + suffix)
+
+    @classmethod
+    def _find_anchored(cls, text: str, needle: str, start: int = 0) -> int:
+        """First whole-word occurrence of ``needle`` at/after ``start``."""
+        if not needle:
+            return -1
+        match = cls._anchored_search_pattern(needle).search(text, start)
+        return match.start() if match else -1
+
+    @classmethod
+    def _find_anchored_nearest(
+            cls, text: str, needle: str, target: int) -> int:
+        """Whole-word occurrence of ``needle`` closest to ``target``."""
+        if not needle:
+            return -1
+        best = -1
+        best_distance = None
+        for match in cls._anchored_search_pattern(needle).finditer(text):
+            distance = abs(match.start() - target)
+            if best_distance is None or distance < best_distance:
+                best, best_distance = match.start(), distance
+        return best
+
+    def _anchor_routed_word(
+            self, text: str, word: str, start: int, end: int,
+    ) -> tuple[int, int, int]:
+        """Locate the spoken ``word`` inside the routed translation text.
+
+        Chat and popup renderings differ in length around math/code, so raw
+        offsets drift after the first example: highlights arrive in reading
+        order, so the first whole-word occurrence at/after the previous
+        highlighted word is taken -- repeated words ("accord", "les"...)
+        advance occurrence by occurrence instead of snapping back. When the
+        popup restarts or jumps (re-reading from the top, clicking a word),
+        the occurrence nearest the popup offset is used instead of an
+        unrelated earlier match. A word that straddles a blanked example
+        (the popup text carries the placeholder, this text has spaces) is
+        anchored token by token, and the caller splits the resulting range
+        around the example so it is never painted.
+        """
+        cursor = self._routed_highlight_cursor
+        whole = word.strip()
+        if whole:
+            found = self._find_anchored(text, whole, cursor)
+            if found == -1:
+                found = self._find_anchored_nearest(text, whole, start)
+            if found != -1:
+                return found, found + len(whole), found + len(whole)
+        tokens = re.findall(r"\w+", word)
+        if not tokens:
+            return start, end, cursor
+        first = self._find_anchored(text, tokens[0], cursor)
+        if first == -1:
+            first = self._find_anchored_nearest(text, tokens[0], start)
+        if first == -1:
+            return start, end, cursor
+        token_end = first + len(tokens[0])
+        for token in tokens[1:]:
+            found = self._find_anchored(text, token, token_end)
+            if found == -1:
+                break
+            token_end = found + len(token)
+        return first, token_end, token_end
 
     def highlight_routed_speech_range(
             self, start: int, end: int, word: str = "") -> None:
@@ -667,47 +750,45 @@ class ChatPanel(QWidget):
         start = max(0, min(int(start), len(text)))
         end = max(start, min(int(end), len(text)))
         if word:
-            # Anchor on the word itself, sequentially: chat and popup
-            # renderings differ in length around math/code, so raw offsets
-            # drift after the first example. Highlights arrive in reading
-            # order, so take the first occurrence at/after the previous
-            # highlighted word -- repeated words ("accord", "les"...)
-            # then advance occurrence by occurrence instead of snapping
-            # back to the nearest one and desynchronizing.
-            cursor_from = self._routed_highlight_cursor
-            found = text.find(word, cursor_from)
-            if found == -1:
-                found = text.find(word)
-            if found != -1:
-                start, end = found, found + len(word)
-                self._routed_highlight_cursor = end
-        cursor = QTextCursor(self.transcript.document())
-        cursor.setPosition(
-            self._routed_speech_document_start
-            + python_to_qt_position(text, start))
-        cursor.setPosition(
-            self._routed_speech_document_start
-            + python_to_qt_position(text, end),
-            QTextCursor.MoveMode.KeepAnchor)
-        selection = QTextEdit.ExtraSelection()
-        selection.cursor = cursor
-        text_format = QTextCharFormat()
-        text_format.setBackground(self._speech_highlight_background)
-        # No foreground override: glyphs keep their own colors over the
-        # translucent wash, so light text stays readable on dark themes
-        # and colored spans (links/code) keep their color.
-        selection.format = text_format
-        self.transcript.setExtraSelections([selection])
-        target_rect = self.transcript.cursorRect(cursor)
-        if not self.transcript.viewport().rect().contains(target_rect.center()):
-            self.transcript.setTextCursor(cursor)
-            self.transcript.ensureCursorVisible()
+            start, end, self._routed_highlight_cursor = (
+                self._anchor_routed_word(text, word, start, end))
+        # Split around blanked examples so a multi-word boundary never
+        # paints the music placeholder sitting between two spoken words.
+        selections = []
+        for piece_start, piece_end in split_highlight_ranges(
+            start, end, self._routed_excluded_ranges
+        ):
+            cursor = QTextCursor(self.transcript.document())
+            cursor.setPosition(
+                self._routed_speech_document_start
+                + python_to_qt_position(text, piece_start))
+            cursor.setPosition(
+                self._routed_speech_document_start
+                + python_to_qt_position(text, piece_end),
+                QTextCursor.MoveMode.KeepAnchor)
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = cursor
+            text_format = QTextCharFormat()
+            text_format.setBackground(self._speech_highlight_background)
+            # No foreground override: glyphs keep their own colors over the
+            # translucent wash, so light text stays readable on dark themes
+            # and colored spans (links/code) keep their color.
+            selection.format = text_format
+            selections.append(selection)
+        self.transcript.setExtraSelections(selections)
+        if selections:
+            target_rect = self.transcript.cursorRect(selections[0].cursor)
+            if not self.transcript.viewport().rect().contains(
+                    target_rect.center()):
+                self.transcript.setTextCursor(selections[0].cursor)
+                self.transcript.ensureCursorVisible()
 
     def clear_routed_speech_highlight(self) -> None:
         if self._speech_active:
             return
         self._routed_speech_text = ""
         self._routed_speech_document_start = None
+        self._routed_excluded_ranges = []
         self.transcript.setExtraSelections([])
 
     def show_translation_failed(self, error: str) -> None:
@@ -1233,6 +1314,7 @@ class ChatPanel(QWidget):
         self._routed_message_indexes.clear()
         self._routed_speech_text = ""
         self._routed_speech_document_start = None
+        self._routed_excluded_ranges = []
 
     def _apply_code_block_style(self) -> None:
         """Style fenced code blocks like the popup does.
@@ -1498,29 +1580,68 @@ class ChatPanel(QWidget):
         return codeish / len(tokens) >= 0.5
 
     @classmethod
-    def _speech_block_text(cls, block) -> str:
-        """Block text as it should be spoken, mirroring the popup.
+    def _speech_block_info(cls, block):
+        """Return (spoken text, excluded local ranges) for one block.
 
         Code fences (LilyPond/LaTeX listings in translations) and
         fixed-pitch runs become spaces of the same length, so TTS skips
-        them while document offsets stay aligned for highlighting.
+        them while document offsets stay aligned for highlighting. The
+        excluded local ranges let the highlight split around them instead
+        of ever painting a code/example block.
         """
+        text = block.text()
         if block.blockFormat().hasProperty(
                 QTextFormat.Property.BlockCodeFence):
-            return " " * len(block.text())
+            if text:
+                return " " * len(text), [(0, len(text))]
+            return "", []
         parts = []
+        excluded: list[tuple[int, int]] = []
+        offset = 0
         iterator = block.begin()
         while not iterator.atEnd():
             fragment = iterator.fragment()
-            text = fragment.text()
-            parts.append(
-                " " * len(text)
-                if fragment.charFormat().fontFixedPitch() else text)
+            fragment_text = fragment.text()
+            if fragment.charFormat().fontFixedPitch():
+                if fragment_text:
+                    excluded.append((offset, offset + len(fragment_text)))
+                parts.append(" " * len(fragment_text))
+            else:
+                parts.append(fragment_text)
+            offset += len(fragment_text)
             iterator += 1
         joined = "".join(parts)
         if cls._looks_like_code_block(joined):
-            return " " * len(joined)
-        return joined
+            if joined:
+                return " " * len(joined), [(0, len(joined))]
+            return "", []
+        return joined, excluded
+
+    @classmethod
+    def _speech_block_text(cls, block) -> str:
+        return cls._speech_block_info(block)[0]
+
+    @staticmethod
+    def _speech_excluded_offsets(
+        speech_texts: list[str],
+        excluded_locals: list[list[tuple[int, int]]],
+        first_index: int,
+        last_index: int,
+        trim: int,
+        final_length: int,
+    ) -> list[tuple[int, int]]:
+        """Map block-local blanked ranges into the sliced speech text."""
+        ranges: list[tuple[int, int]] = []
+        cursor = 0
+        for index in range(first_index, last_index + 1):
+            text = speech_texts[index]
+            for local_start, local_end in excluded_locals[index]:
+                start = max(0, cursor + local_start - trim)
+                end = min(final_length, cursor + local_end - trim)
+                if end > start:
+                    ranges.append((start, end))
+            cursor += len(text) + 1
+        return ranges
 
     def _start_speech_from_position(
         self, position: int, *, whole_message: bool = False,
@@ -1545,34 +1666,56 @@ class ChatPanel(QWidget):
         if role not in {"user", "assistant"}:
             return
         clicked_block = cursor.block()
-        clicked_in_content = any(
-            block.position() == clicked_block.position()
-            for block in content_blocks
+        content_index = next(
+            (
+                index for index, block in enumerate(content_blocks)
+                if block.position() == clicked_block.position()
+            ),
+            None,
         )
-        clicked_speech_text = self._speech_block_text(clicked_block)
+        clicked_in_content = content_index is not None
+        clicked_speech_text = (
+            self._speech_block_text(clicked_block)
+            if clicked_in_content else ""
+        )
         if clicked_in_content and not clicked_speech_text.strip():
             # Clicked inside a code block: nothing speakable there, so
             # read the message from its first speakable block instead of
             # doing nothing.
             whole_message = True
 
+        # Keep every block between the start and the last speakable block
+        # in the speech text, blanking code blocks with spaces of the same
+        # length. Speech offsets then stay 1:1 with transcript document
+        # offsets, so the highlight jumps over examples exactly as the
+        # voice does instead of drifting onto them.
+        speech_infos = [
+            self._speech_block_info(block) for block in content_blocks
+        ]
+        speech_texts = [text for text, _excluded in speech_infos]
+        excluded_locals = [excluded for _text, excluded in speech_infos]
+        readable_indexes = [
+            index for index, text in enumerate(speech_texts) if text.strip()
+        ]
+        if not readable_indexes:
+            return
+
         # A click on the "You"/"Chat" header or on the blank line around it is
         # still inside the message area: read the whole message from its first
         # sentence. Only a click on a word starts from that word.
         if whole_message or not clicked_in_content:
-            readable_blocks = [
-                block for block in content_blocks
-                if self._speech_block_text(block).strip()
-            ]
-            if not readable_blocks:
-                return
-            first_block = readable_blocks[0]
-            first_text = self._speech_block_text(first_block)
-            leading_whitespace = len(first_text) - len(first_text.lstrip())
-            speech_text = "\n".join(
-                [first_text[leading_whitespace:]]
-                + [self._speech_block_text(block) for block in readable_blocks[1:]]
-            )
+            first_index = readable_indexes[0]
+            last_index = readable_indexes[-1]
+            first_block = content_blocks[first_index]
+            first_text = speech_texts[first_index]
+            joined_text = "\n".join(
+                speech_texts[first_index:last_index + 1])
+            leading_whitespace = (
+                len(joined_text) - len(joined_text.lstrip()))
+            speech_text = joined_text[leading_whitespace:].rstrip()
+            excluded_ranges = self._speech_excluded_offsets(
+                speech_texts, excluded_locals, first_index, last_index,
+                leading_whitespace, len(speech_text))
             document_start = (
                 first_block.position()
                 + python_to_qt_position(first_text, leading_whitespace)
@@ -1582,22 +1725,23 @@ class ChatPanel(QWidget):
             clicked_text = clicked_speech_text
             text_position = qt_to_python_position(
                 clicked_text, cursor.positionInBlock())
-            start = speech_start_offset(clicked_text, text_position)
-            if start >= len(clicked_text):
+            start_offset = speech_start_offset(clicked_text, text_position)
+            if start_offset >= len(clicked_text):
                 return
-            readable_blocks = [
-                clicked_text[start:]
-            ] + [
-                self._speech_block_text(block)
-                for block in content_blocks
-                if block.position() > clicked_block.position()
-                and self._speech_block_text(block).strip()
-            ]
-            speech_text = "\n".join(readable_blocks)
+            last_index = max(readable_indexes[-1], content_index)
+            joined_text = "\n".join(
+                speech_texts[content_index:last_index + 1])
+            speech_text = joined_text[start_offset:].rstrip()
+            if not speech_text.strip():
+                return
+            excluded_ranges = self._speech_excluded_offsets(
+                speech_texts, excluded_locals, content_index, last_index,
+                start_offset, len(speech_text))
             document_start = (
                 clicked_block.position()
-                + python_to_qt_position(clicked_text, start)
+                + python_to_qt_position(clicked_text, start_offset)
             )
+            start = 0
         if not speech_text.strip():
             return
         word_start, word_end = speech_word_span(
@@ -1632,6 +1776,7 @@ class ChatPanel(QWidget):
             self._speech_started_callback()
         self._speech_text = speech_text
         self._speech_document_start = document_start
+        self._speech_excluded_ranges = excluded_ranges
         self._speech_message_start = marker_position
         self._speech_index = 0
         self._speech_paths.clear()
@@ -1877,26 +2022,34 @@ class ChatPanel(QWidget):
     def _highlight_speech_range(self, start: int, end: int) -> None:
         if self._speech_document_start is None:
             return
-        cursor = QTextCursor(self.transcript.document())
-        cursor.setPosition(self._speech_document_start + python_to_qt_position(
-            self._speech_text, start))
-        cursor.setPosition(self._speech_document_start + python_to_qt_position(
-            self._speech_text, end), QTextCursor.MoveMode.KeepAnchor)
-        selection = QTextEdit.ExtraSelection()
-        selection.cursor = cursor
-        text_format = QTextCharFormat()
-        text_format.setBackground(self._speech_highlight_background)
-        # No foreground override: glyphs keep their own colors over the
-        # translucent wash, so light text stays readable on dark themes
-        # and colored spans (links/code) keep their color.
-        selection.format = text_format
-        self.transcript.setExtraSelections([selection])
-        target_rect = self.transcript.cursorRect(cursor)
-        if not self.transcript.viewport().rect().contains(
-            target_rect.center()
+        selections = []
+        for piece_start, piece_end in split_highlight_ranges(
+            start, end, self._speech_excluded_ranges
         ):
-            self.transcript.setTextCursor(cursor)
-            self.transcript.ensureCursorVisible()
+            cursor = QTextCursor(self.transcript.document())
+            cursor.setPosition(
+                self._speech_document_start
+                + python_to_qt_position(self._speech_text, piece_start))
+            cursor.setPosition(
+                self._speech_document_start
+                + python_to_qt_position(self._speech_text, piece_end),
+                QTextCursor.MoveMode.KeepAnchor)
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = cursor
+            text_format = QTextCharFormat()
+            text_format.setBackground(self._speech_highlight_background)
+            # No foreground override: glyphs keep their own colors over the
+            # translucent wash, so light text stays readable on dark themes
+            # and colored spans (links/code) keep their color.
+            selection.format = text_format
+            selections.append(selection)
+        self.transcript.setExtraSelections(selections)
+        if selections:
+            target_rect = self.transcript.cursorRect(selections[0].cursor)
+            if not self.transcript.viewport().rect().contains(
+                    target_rect.center()):
+                self.transcript.setTextCursor(selections[0].cursor)
+                self.transcript.ensureCursorVisible()
 
     def _sync_speech_controls(self) -> None:
         has_assistant_reply = any(
@@ -1951,6 +2104,7 @@ class ChatPanel(QWidget):
         self._reset_speech_stream()
         self._speech_document_start = None
         self._speech_message_start = None
+        self._speech_excluded_ranges = []
         self.transcript.setExtraSelections([])
         self._player.stop()
         self._player.setSource(QUrl())
@@ -1969,6 +2123,7 @@ class ChatPanel(QWidget):
         self._reset_speech_stream()
         self._speech_document_start = None
         self._speech_message_start = None
+        self._speech_excluded_ranges = []
         self.transcript.setExtraSelections([])
         self._player.stop()
         self._player.setSource(QUrl())

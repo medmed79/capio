@@ -351,7 +351,7 @@ def _cache_key(
     ssml_language: str | None = None,
     engine: str = "edge",
 ) -> str:
-    parts = ["v18", engine, voice, rate]
+    parts = ["v20", engine, voice, rate]
     if ssml_language is not None:
         parts.append(f"ssml-language:{ssml_language}")
     parts.append(segment)
@@ -1276,6 +1276,13 @@ class SpeechWorker(QThread):
         # A continuous read may contain thousands of words. Tokenizing the
         # complete passage on every WordBoundary makes alignment quadratic.
         spoken_words = _speech_source_word_spans(synthesis_text)
+        boundary_aligner = (
+            _BoundaryAligner([
+                synthesis_text[start:end] for start, end in spoken_words
+            ])
+            if len(spoken_words) == len(spans)
+            else None
+        )
         chunks: list[bytes] = []
         stream: tuple[AudioStreamServer, str] | None = None
         word_index = 0
@@ -1371,32 +1378,46 @@ class SpeechWorker(QThread):
                                     1,
                                 ),
                             )
-                    first_word = word_index
-                    matched = _match_synthesis_boundary_span(
-                        chunk.get("text", ""), synthesis_text,
-                        self._source_text, spans, word_index,
-                        spoken_words=spoken_words)
-                    if matched is not None:
-                        start, end, word_index = matched
-                        boundary_word_ranges.append((first_word, word_index))
-                        boundary = (
-                            int(chunk["offset"]), int(chunk["duration"]),
-                            start + self._source_offset,
-                            end + self._source_offset,
+                    boundary_text = chunk.get("text", "")
+                    if boundary_aligner is not None:
+                        matched_words = boundary_aligner.match(boundary_text)
+                        if matched_words is None:
+                            continue
+                        matched_start, word_index = matched_words
+                        start = spans[matched_start][0]
+                        end = spans[word_index - 1][1]
+                    else:
+                        matched = _match_synthesis_boundary_span(
+                            boundary_text, synthesis_text,
+                            self._source_text, spans, word_index,
+                            spoken_words=spoken_words, with_index=True)
+                        if matched is None:
+                            continue
+                        start, end, word_index, matched_start = matched
+                    # Store the exact matched word range, not the whole range
+                    # since the previous boundary: a boundary that failed to
+                    # match (digit spelled out, symbol) must never make the
+                    # next cached boundary swallow it and the example blocks
+                    # sitting between them.
+                    boundary_word_ranges.append((matched_start, word_index))
+                    boundary = (
+                        int(chunk["offset"]), int(chunk["duration"]),
+                        start + self._source_offset,
+                        end + self._source_offset,
+                    )
+                    boundaries.append(boundary)
+                    if continuous_token is not None:
+                        self.word_boundary_ready.emit(
+                            0,
+                            (
+                                boundary[0] + continuous_offset_ticks,
+                                boundary[1],
+                                boundary[2],
+                                boundary[3],
+                            ),
                         )
-                        boundaries.append(boundary)
-                        if continuous_token is not None:
-                            self.word_boundary_ready.emit(
-                                0,
-                                (
-                                    boundary[0] + continuous_offset_ticks,
-                                    boundary[1],
-                                    boundary[2],
-                                    boundary[3],
-                                ),
-                            )
-                        elif emit_word_boundaries:
-                            self.word_boundary_ready.emit(index, boundary)
+                    elif emit_word_boundaries:
+                        self.word_boundary_ready.emit(index, boundary)
             if not chunks:
                 raise RuntimeError("Edge TTS returned no audio for a speech segment.")
             audio = b"".join(chunks)
@@ -2537,30 +2558,201 @@ prefix of the boundary, so this bound is only a safety valve.
 """
 
 
+def split_highlight_ranges(
+    start: int,
+    end: int,
+    excluded: list[tuple[int, int]] | None,
+) -> list[tuple[int, int]]:
+    """Split ``[start, end)`` so blanked/example intervals stay unlit."""
+    start = max(0, int(start))
+    end = max(start, int(end))
+    if end <= start:
+        return []
+    if not excluded:
+        return [(start, end)]
+    pieces: list[tuple[int, int]] = []
+    cursor = start
+    for excluded_start, excluded_end in sorted(excluded):
+        if excluded_end <= cursor:
+            continue
+        if excluded_start >= end:
+            break
+        if excluded_start > cursor:
+            pieces.append((cursor, min(excluded_start, end)))
+        cursor = max(cursor, excluded_end)
+        if cursor >= end:
+            break
+    if cursor < end:
+        pieces.append((cursor, end))
+    return [(piece_start, piece_end)
+            for piece_start, piece_end in pieces
+            if piece_end > piece_start]
+
+
+def _accent_elided_boundary_token(token: str) -> str:
+    """Token as the provider reports it when it splits on accented letters.
+
+    The multilingual Edge voice emits one ``WordBoundary`` per unaccented
+    fragment of an accented word and drops the accented letters from the
+    reported text: ``Première`` arrives as ``Premi`` then ``re``, ``règle``
+    as ``r`` then ``gle``, ``œuvre`` as ``uvre``. Removing accented Latin
+    characters (and Latin ligatures) reproduces exactly those fragments.
+    """
+    kept: list[str] = []
+    for character in unicodedata.normalize("NFC", token):
+        if character in "œŒæÆ":
+            continue
+        decomposition = unicodedata.normalize("NFKD", character)
+        if (
+            decomposition != character
+            and any(unicodedata.category(part).startswith("M")
+                    for part in decomposition[1:])
+            and "LATIN" in unicodedata.name(decomposition[0], "")
+        ):
+            continue
+        kept.append(character)
+    return _normalize_boundary_token("".join(kept))
+
+
+def _boundary_word_forms(token: str) -> tuple[str, ...]:
+    """Every spelling a provider boundary may use for one source word."""
+    forms: list[str] = []
+    for form in (
+        _normalize_boundary_token(token),
+        _accent_elided_boundary_token(token),
+    ):
+        if form and form not in forms:
+            forms.append(form)
+    return tuple(forms)
+
+
+def _match_word_forms(
+    target: str,
+    forms: list[tuple[str, ...]],
+    start_index: int,
+    *,
+    max_words: int = _MAX_BOUNDARY_WORDS,
+) -> int | None:
+    """Return the exclusive end word index when whole words spell ``target``."""
+    candidates = {""}
+    stop = min(start_index + max_words, len(forms))
+    for end_index in range(start_index, stop):
+        word_forms = forms[end_index]
+        if not word_forms:
+            return None
+        next_candidates: set[str] = set()
+        for prefix in candidates:
+            for form in word_forms:
+                joined = prefix + form
+                if not joined:
+                    continue
+                if joined == target:
+                    return end_index + 1
+                if target.startswith(joined):
+                    next_candidates.add(joined)
+        if not next_candidates:
+            return None
+        candidates = next_candidates
+    return None
+
+
+class _BoundaryAligner:
+    """Align a stream of provider boundaries with the spoken source words.
+
+    Provider boundaries are not guaranteed to be one per source word:
+    they merge short groups ("4 et 5"), and the multilingual voice splits
+    accented words at the accented letter while omitting that letter
+    ("Premi" + "re"). A fragment keeps the highlight on the whole word it
+    belongs to; only the fragment that completes the word advances the
+    cursor, so a fragment such as "les" (from "parallèles") or "e" (from
+    "diminuée") can never be matched to a later unrelated word and drag
+    the highlight ahead of the voice.
+    """
+
+    _RESYNC_WORDS = 4
+
+    def __init__(self, words: list[str]):
+        self._forms = [_boundary_word_forms(word) for word in words]
+        self._next_word = 0
+        self._active_word: int | None = None
+        self._active_accum = ""
+
+    def match(self, boundary_text: str) -> tuple[int, int] | None:
+        """Return ``(first_word, end_word_exclusive)`` for this boundary."""
+        target = _normalize_boundary_token(boundary_text)
+        if not target:
+            return None
+        if self._active_word is not None:
+            word_index = self._active_word
+            forms = self._forms[word_index]
+            combined = self._active_accum + target
+            if any(combined == form for form in forms):
+                self._clear_active(word_index + 1)
+                return word_index, word_index + 1
+            if any(form.startswith(combined) for form in forms):
+                self._active_accum = combined
+                return word_index, word_index + 1
+            # The provider abandoned the rest of the word (or reported an
+            # unexpected fragment): let it go and resynchronize below.
+            self._clear_active(word_index + 1)
+        start_limit = min(
+            self._next_word + self._RESYNC_WORDS, len(self._forms))
+        for start_index in range(self._next_word, start_limit):
+            end_index = _match_word_forms(target, self._forms, start_index)
+            if end_index is not None:
+                self._next_word = end_index
+                return start_index, end_index
+            if start_index != self._next_word:
+                continue
+            forms = self._forms[start_index]
+            if any(
+                form.startswith(target) and form != target
+                for form in forms
+            ):
+                self._active_word = start_index
+                self._active_accum = target
+                return start_index, start_index + 1
+        return None
+
+    def _clear_active(self, next_word: int) -> None:
+        self._active_word = None
+        self._active_accum = ""
+        self._next_word = next_word
+
+
 def _match_boundary_span(
     boundary_text: str,
     source_text: str,
     spans: list[tuple[int, int]],
     next_word_index: int,
-) -> tuple[int, int, int] | None:
+    *,
+    with_index: bool = False,
+):
     """Align a provider boundary with the next consecutive source words."""
     target = _normalize_boundary_token(boundary_text)
     if not target or next_word_index >= len(spans):
         return None
     start_index = next_word_index
-    combined = ""
-    for end_index in range(
-            start_index, min(start_index + _MAX_BOUNDARY_WORDS, len(spans))):
-        start, end = spans[end_index]
-        source_token = _normalize_boundary_token(source_text[start:end])
-        combined += source_token
-        if combined == target:
-            return spans[start_index][0], end, end_index + 1
-        if len(combined) > len(target) or not target.startswith(combined):
-            break
-        if end_index == start_index and combined.startswith(target):
-            matched_end = min(end, start + len(boundary_text))
-            return start, matched_end, start_index + 1
+    forms = [
+        _boundary_word_forms(source_text[start:end])
+        for start, end in spans
+    ]
+    end_index = _match_word_forms(target, forms, start_index)
+    if end_index is not None:
+        result = (
+            spans[start_index][0],
+            spans[end_index - 1][1],
+            end_index,
+        )
+        return (*result, start_index) if with_index else result
+    first_start, first_end = spans[start_index]
+    if any(
+        form.startswith(target) and form != target
+        for form in forms[start_index]
+    ):
+        matched_end = min(first_end, first_start + len(boundary_text))
+        result = (first_start, matched_end, start_index + 1)
+        return (*result, start_index) if with_index else result
     return None
 
 
@@ -2588,31 +2780,30 @@ def _match_synthesis_boundary_span(
     next_word_index: int,
     *,
     spoken_words: list[tuple[int, int]] | None = None,
-) -> tuple[int, int, int] | None:
+    with_index: bool = False,
+):
     """Prefer alignment against the actual spoken words after pronunciation conversion."""
     target = _normalize_boundary_token(boundary_text)
     if spoken_words is None:
         spoken_words = _speech_source_word_spans(synthesis_text)
     if target:
+        spoken_forms = [
+            _boundary_word_forms(synthesis_text[start:end])
+            for start, end in spoken_words
+        ]
         search_end = min(next_word_index + 4, len(spoken_words))
         for start_index in range(next_word_index, search_end):
-            combined = ""
-            for end_index in range(
-                start_index,
-                min(start_index + _MAX_BOUNDARY_WORDS, len(spoken_words)),
-            ):
-                start, end = spoken_words[end_index]
-                combined += _normalize_boundary_token(
-                    synthesis_text[start:end])
-                if combined == target:
-                    if end_index >= len(source_spans):
-                        return None
-                    return (
-                        source_spans[start_index][0],
-                        source_spans[end_index][1],
-                        end_index + 1,
-                    )
-                if len(combined) > len(target) or not target.startswith(combined):
-                    break
+            end_index = _match_word_forms(
+                target, spoken_forms, start_index)
+            if end_index is not None:
+                if end_index > len(source_spans):
+                    return None
+                result = (
+                    source_spans[start_index][0],
+                    source_spans[end_index - 1][1],
+                    end_index,
+                )
+                return (*result, start_index) if with_index else result
     return _match_boundary_span(
-        boundary_text, source_text, source_spans, next_word_index)
+        boundary_text, source_text, source_spans, next_word_index,
+        with_index=with_index)

@@ -227,6 +227,183 @@ class TestSpeechBoundaryAlignment(unittest.TestCase):
             (first_notation_start, first_notation_start + 3, 8),
         )
 
+    def test_accent_fragments_keep_the_highlight_on_the_spoken_word(self):
+        from popup.speech_worker import _BoundaryAligner, _speech_source_word_spans
+
+        text = (
+            "Première phrase, portée diminuée et la règle des octaves "
+            "parallèles les soutient ; vérifier après l'œuvre."
+        )
+        words = [
+            text[start:end] for start, end in _speech_source_word_spans(text)
+        ]
+        aligner = _BoundaryAligner(words)
+        # Captured from Edge multilingual synthesis of the same sentence:
+        # the voice emits separate boundaries at accented letters, dropping
+        # the accented character ("Première" -> "Premi" + "re").
+        boundaries = [
+            "Premi", "re", "phrase", "port", "e", "diminu", "e", "et", "la",
+            "r", "gle", "des", "octaves", "parall", "les", "les", "soutient",
+            "v", "rifier", "apr", "s", "l", "uvre",
+        ]
+        mapped = []
+        for boundary in boundaries:
+            result = aligner.match(boundary)
+            self.assertIsNotNone(result, boundary)
+            start, end = result
+            mapped.append(" ".join(words[start:end]))
+        self.assertEqual(mapped, [
+            "Première", "Première", "phrase", "portée", "portée",
+            "diminuée", "diminuée", "et", "la", "règle", "règle", "des",
+            "octaves", "parallèles", "parallèles", "les", "soutient",
+            "vérifier", "vérifier", "après", "après", "l", "œuvre",
+        ])
+
+    def test_worker_maps_accent_fragments_to_whole_source_word_spans(self):
+        import asyncio
+        from popup import speech_worker
+        from popup.speech_worker import SpeechWorker
+
+        text = "Première diminuée et la règle parallèles."
+        boundary_texts = [
+            "Premi", "re", "diminu", "e", "et", "la", "r", "gle",
+            "parall", "les",
+        ]
+
+        class FakeStreamServer:
+            def create_stream(self):
+                return "stream", "http://localhost/stream"
+
+            def write(self, _token, _audio):
+                pass
+
+            def finish(self, _token):
+                pass
+
+        class FakeCommunicate:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"audio"}
+                for index, word in enumerate(boundary_texts):
+                    yield {
+                        "type": "WordBoundary",
+                        "offset": index * 10_000_000,
+                        "duration": 10_000_000,
+                        "text": word,
+                    }
+
+        worker = SpeechWorker(
+            text,
+            target_language="fr",
+            fast=False,
+            stream_server=FakeStreamServer(),
+        )
+        result_spans = worker._segment_word_spans[0]
+        fake_edge_tts = type("FakeEdgeTTS", (), {
+            "Communicate": FakeCommunicate,
+        })
+        with mock.patch.object(speech_worker, "edge_tts", fake_edge_tts), \
+                mock.patch.object(
+                    worker, "_store_temp",
+                    side_effect=lambda _audio, boundaries: ("audio", boundaries),
+                ):
+            _, boundaries = asyncio.run(worker._make_segment(0))
+
+        expected_word_indexes = [0, 0, 1, 1, 2, 3, 4, 4, 5, 5]
+        self.assertEqual(len(boundaries), len(expected_word_indexes))
+        for boundary, word_index in zip(boundaries, expected_word_indexes):
+            self.assertEqual(boundary[2:], result_spans[word_index])
+
+    def test_cached_boundaries_do_not_swallow_blanked_examples(self):
+        import asyncio
+        import tempfile
+        from pathlib import Path
+        from popup import speech_worker
+        from popup.speech_worker import SpeechWorker
+
+        speech_text = "Début 2\n     \nfin accord."
+
+        class FakeStreamServer:
+            def create_stream(self):
+                return "stream", "http://localhost/stream"
+
+            def write(self, _token, _audio):
+                pass
+
+            def finish(self, _token):
+                pass
+
+        class FakeCommunicate:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def stream(self):
+                yield {"type": "audio", "data": b"audio"}
+                for index, word in enumerate(
+                        ("Début", "deux", "fin", "accord")):
+                    yield {
+                        "type": "WordBoundary",
+                        "offset": index * 10_000_000,
+                        "duration": 10_000_000,
+                        "text": word,
+                    }
+
+        fake_edge_tts = type("FakeEdgeTTS", (), {
+            "Communicate": FakeCommunicate,
+        })
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(
+                    speech_worker, "_cache_dir",
+                    return_value=Path(directory),
+                ), mock.patch.object(speech_worker, "edge_tts", fake_edge_tts):
+            worker = SpeechWorker(
+                speech_text,
+                target_language="fr",
+                fast=True,
+                stream_server=FakeStreamServer(),
+            )
+            spans = worker._segment_word_spans[0]
+            _, live = asyncio.run(worker._make_segment(0))
+            replay = SpeechWorker(
+                speech_text,
+                target_language="fr",
+                fast=True,
+                stream_server=FakeStreamServer(),
+            )
+            _, cached = asyncio.run(replay._make_segment(0))
+
+        # "deux" does not match the written "2": the next boundary must keep
+        # its exact "fin" span, never start at the previous cursor and span
+        # the blanked music example sitting between them.
+        self.assertEqual(
+            [boundary[2:] for boundary in live],
+            [spans[0], spans[2], spans[3]],
+        )
+        self.assertEqual(
+            [boundary[2:] for boundary in cached],
+            [spans[0], spans[2], spans[3]],
+        )
+        self.assertNotIn(
+            (spans[1][0], spans[2][1]),
+            [boundary[2:] for boundary in cached],
+        )
+
+    def test_split_highlight_ranges_never_lights_blanked_examples(self):
+        from popup.speech_worker import split_highlight_ranges
+
+        self.assertEqual(
+            split_highlight_ranges(10, 30, [(12, 20)]),
+            [(10, 12), (20, 30)],
+        )
+        self.assertEqual(
+            split_highlight_ranges(10, 20, [(0, 5), (20, 30)]),
+            [(10, 20)],
+        )
+        self.assertEqual(split_highlight_ranges(10, 20, [(10, 20)]), [])
+        self.assertEqual(split_highlight_ranges(10, 20, [(0, 4)]), [(10, 20)])
+
 
 class TestSpeechStreamBackpressure(unittest.TestCase):
     def test_blocked_stream_write_does_not_block_other_synthesis_tasks(self):

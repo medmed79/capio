@@ -54,6 +54,7 @@ from .speech_worker import (
     speech_word_span,
     configured_speech_rate, speech_language, speech_rate_setting_key,
     build_latin_only_speech, is_no_audio_error, learn_latin_pairs,
+    split_highlight_ranges,
 )
 from config.settings import (
     configure_playback_volume,
@@ -153,6 +154,55 @@ def _expanded_document_text(document, selection=None) -> str:
     if start is None:
         return "\n".join(blocks)
     return "\n".join(blocks).strip("\n")
+
+
+def _speech_excluded_document_ranges(document) -> list[tuple[int, int]]:
+    """Document ranges that speech removes (examples, code, tiny text).
+
+    Offsets are Python code-point offsets into ``document.toPlainText()``,
+    exactly like the offsets used by speech-to-document highlighting. The
+    highlight splits around these ranges so a spoken boundary can never light
+    up a blanked music example.
+    """
+    ranges: list[tuple[int, int]] = []
+    doc_offset = 0
+    block = document.begin()
+    while block.isValid():
+        text = block.text()
+        block_length = len(text)
+        if text:
+            if block.blockFormat().hasProperty(
+                    QTextFormat.Property.BlockCodeFence):
+                ranges.append((doc_offset, doc_offset + block_length))
+            else:
+                local_offset = 0
+                iterator = block.begin()
+                while not iterator.atEnd():
+                    fragment = iterator.fragment()
+                    fragment_text = fragment.text()
+                    char_format = fragment.charFormat()
+                    is_small_peripheral_text = (
+                        char_format.hasProperty(
+                            QTextFormat.Property.FontSizeAdjustment)
+                        and char_format.property(
+                            QTextFormat.Property.FontSizeAdjustment) < 0
+                    )
+                    if fragment_text and (
+                        char_format.fontFixedPitch()
+                        or is_small_peripheral_text
+                    ):
+                        ranges.append((
+                            doc_offset + local_offset,
+                            doc_offset + local_offset + len(fragment_text),
+                        ))
+                    local_offset += len(fragment_text)
+                    iterator += 1
+        doc_offset += block_length
+        next_block = block.next()
+        if next_block.isValid():
+            doc_offset += 1
+        block = next_block
+    return ranges
 
 
 def _speech_text_and_segments(document):
@@ -2564,6 +2614,17 @@ class TranslatePopup(QDialog):
         self._speech_segments_cache = (revision, segments)
         return segments
 
+    def _doc_speech_excluded_ranges(self):
+        """Document examples/code ranges that read-aloud blanks out."""
+        document = self.result.document()
+        revision = document.revision()
+        cached = getattr(self, "_speech_excluded_cache", None)
+        if cached is not None and cached[0] == revision:
+            return cached[1]
+        ranges = _speech_excluded_document_ranges(document)
+        self._speech_excluded_cache = (revision, ranges)
+        return ranges
+
     def _speech_idle_label(self) -> str:
         return (
             "Read answer"
@@ -4146,22 +4207,31 @@ class TranslatePopup(QDialog):
         # alone drift -- the word text anchors the mirrored highlight.
         self.speechHighlightChanged.emit(
             doc_start, doc_end, source_text[doc_start:doc_end])
-        cursor = self.result.textCursor()
-        cursor.setPosition(python_to_qt_position(source_text, doc_start))
-        cursor.setPosition(
-            python_to_qt_position(source_text, doc_end),
-            QTextCursor.MoveMode.KeepAnchor,
-        )
-        selection = QTextEdit.ExtraSelection()
-        selection.cursor = cursor
-        text_format = QTextCharFormat()
-        # Translucent yellow wash (highlighter/multiply style): glyphs
-        # keep their own colors on top instead of sitting under an opaque
-        # fill, readable on light and dark popup surfaces alike.
-        text_format.setBackground(QColor(255, 241, 118, 80))
-        selection.format = text_format
-        self.result.setExtraSelections([selection])
-        self._keep_speech_highlight_visible(cursor)
+        # A boundary may group several spoken words; if a blanked example
+        # sits between them, select only the word pieces on either side so
+        # the example itself is never painted.
+        selections = []
+        for piece_start, piece_end in split_highlight_ranges(
+            doc_start, doc_end, self._doc_speech_excluded_ranges()
+        ):
+            cursor = self.result.textCursor()
+            cursor.setPosition(python_to_qt_position(source_text, piece_start))
+            cursor.setPosition(
+                python_to_qt_position(source_text, piece_end),
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = cursor
+            text_format = QTextCharFormat()
+            # Translucent yellow wash (highlighter/multiply style): glyphs
+            # keep their own colors on top of an opaque fill; readable on
+            # light and dark popup surfaces alike.
+            text_format.setBackground(QColor(255, 241, 118, 80))
+            selection.format = text_format
+            selections.append(selection)
+        self.result.setExtraSelections(selections)
+        if selections:
+            self._keep_speech_highlight_visible(selections[0].cursor)
 
     def _keep_speech_highlight_visible(self, cursor) -> None:
         if self._speech_auto_scroll_suspended:

@@ -233,6 +233,185 @@ class TestPopupMathIntegration(unittest.TestCase):
         self.assertNotIn("S | D | T", speech)
         self.assertIn("(1)/(2)", speech)
 
+    def test_highlight_splits_around_music_example_in_popup_and_chat(self):
+        from popup.translate_popup import _map_doc_offset_to_speech
+        from ui.chat_panel import ChatPanel
+
+        popup = self._popup_with_math()
+        markdown = (
+            "Première phrase avec l'accord parfait majeur\n\n"
+            "```music\n♪ ♪ ♪\n```\n\n"
+            "et la suite immédiate du texte."
+        )
+        popup._render_markdown(markdown)
+        chat = ChatPanel(lambda: dict(DEFAULTS, target_language="fr"))
+        self.addCleanup(chat.close)
+        chat.show()
+        self.app.processEvents()
+        chat.show_translation("src", markdown, "")
+        self.app.processEvents()
+        popup.speechHighlightChanged.connect(
+            lambda start, end, word="":
+                chat.highlight_routed_speech_range(start, end, word))
+
+        plain = popup.result.toPlainText()
+        self.assertIn("♪ ♪ ♪", plain)
+        start = plain.index("majeur")
+        end = plain.index("et la suite") + 2
+        segments = popup._doc_speech_segments()
+        popup._highlight_translation_range(
+            _map_doc_offset_to_speech(segments, start),
+            _map_doc_offset_to_speech(segments, end, is_end=True),
+        )
+        for widget, text in (
+            (popup.result, plain),
+            (chat.transcript, chat.transcript.toPlainText()),
+        ):
+            pieces = [
+                text[selection.cursor.selectionStart():
+                     selection.cursor.selectionEnd()]
+                for selection in widget.extraSelections()
+            ]
+            self.assertEqual(len(pieces), 2)
+            self.assertTrue(all("♪" not in piece for piece in pieces))
+            self.assertEqual(pieces[0].strip(), "majeur")
+            self.assertEqual(pieces[1].strip(), "et")
+
+    def test_routed_highlight_anchors_whole_words_and_recovers_after_a_jump(self):
+        from ui.chat_panel import ChatPanel
+
+        chat = ChatPanel(lambda: dict(DEFAULTS, target_language="fr"))
+        self.addCleanup(chat.close)
+        chat.show()
+        self.app.processEvents()
+        markdown = (
+            "La première phrase avec un accord parfait.\n\n"
+            "```music\n♪ ♪ ♪\n```\n\n"
+            "Puis la suite a une autre valeur, accord compris."
+        )
+        chat.show_translation("src", markdown, "")
+        self.app.processEvents()
+
+        def selected_spans():
+            spans = []
+            for selection in chat.transcript.extraSelections():
+                cursor = selection.cursor
+                spans.append((
+                    cursor.selectionStart(), cursor.selectionEnd()))
+            return spans
+
+        def selected():
+            plain = chat.transcript.toPlainText()
+            return [
+                plain[start:end] for start, end in selected_spans()
+            ]
+
+        text = chat._routed_speech_text
+        # A one-letter word must anchor on the standalone word, never on the
+        # "a" inside "parfait".
+        chat._routed_highlight_cursor = 0
+        standalone_a = text.index(" a ", text.index("Puis")) + 1
+        chat.highlight_routed_speech_range(
+            standalone_a, standalone_a + 1, "a")
+        self.assertEqual(selected(), ["a"])
+
+        # Repeated words advance occurrence by occurrence in reading order.
+        first_accord = text.index("accord")
+        second_accord = text.index("accord", first_accord + 6)
+        chat._routed_highlight_cursor = 0
+        chat.highlight_routed_speech_range(
+            first_accord, first_accord + 6, "accord")
+        first_start = selected_spans()[0][0]
+        chat.highlight_routed_speech_range(
+            second_accord, second_accord + 6, "accord")
+        second_start = selected_spans()[0][0]
+        self.assertLess(first_start, second_start)
+        self.assertEqual(selected(), ["accord"])
+        self.assertEqual(
+            second_start - chat._routed_speech_document_start,
+            second_accord,
+        )
+
+        # Jumping back to a previous repeated word (restart / click) anchors
+        # on the occurrence nearest the popup offset, not the stale cursor.
+        chat.highlight_routed_speech_range(
+            first_accord, first_accord + 6, "accord")
+        jumped_start = selected_spans()[0][0]
+        self.assertEqual(
+            jumped_start - chat._routed_speech_document_start,
+            first_accord,
+        )
+
+    def test_chat_own_speech_highlights_words_around_music_example(self):
+        from PySide6.QtCore import QObject, Signal
+        import ui.chat_panel as chat_module
+        from ui.chat_panel import ChatPanel
+
+        chat = ChatPanel(lambda: dict(DEFAULTS, target_language="fr"))
+        self.addCleanup(chat.close)
+        chat.show()
+        self.app.processEvents()
+        chat.show_translation(
+            "src",
+            "Première phrase avec l'accord parfait majeur\n\n"
+            "```music\n♪ ♪ ♪\n```\n\n"
+            "et la suite immédiate du texte.",
+            "",
+        )
+        self.app.processEvents()
+
+        class FakeWorker(QObject):
+            segment_stream_ready = Signal(int, str)
+            word_boundary_ready = Signal(int, object)
+            segment_ready = Signal(int, str)
+            word_boundaries = Signal(int, object)
+            failed = Signal(str)
+            finished = Signal()
+
+            def __init__(self, *_args, **_kwargs):
+                super().__init__()
+
+            def start(self):
+                pass
+
+            def isRunning(self):
+                return True
+
+            def requestInterruption(self):
+                pass
+
+            def cleanup_output(self):
+                pass
+
+        with mock.patch.object(
+                chat_module, "speech_available", lambda *a, **k: True,
+        ), mock.patch.object(chat_module, "SpeechWorker", FakeWorker):
+            chat._read_latest_chat_aloud()
+            self.app.processEvents()
+            speech = chat._speech_text
+            self.assertNotIn("♪", speech)
+            plain = chat.transcript.toPlainText()
+            speech_start = speech.index("majeur")
+            speech_end = speech.index("et la suite", speech_start) + 2
+            chat._highlight_speech_range(speech_start, speech_end)
+            pieces = [
+                plain[selection.cursor.selectionStart():
+                      selection.cursor.selectionEnd()]
+                for selection in chat.transcript.extraSelections()
+            ]
+            self.assertEqual(len(pieces), 2)
+            self.assertTrue(all("♪" not in piece for piece in pieces))
+            for word in ("et", "suite", "immédiate"):
+                position = speech.index(word)
+                chat._highlight_speech_range(position, position + len(word))
+                selection = chat.transcript.extraSelections()[0]
+                self.assertEqual(
+                    plain[selection.cursor.selectionStart():
+                          selection.cursor.selectionEnd()],
+                    word,
+                )
+            chat._stop_speech()
+
 
 if __name__ == "__main__":
     unittest.main()
