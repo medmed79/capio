@@ -150,6 +150,20 @@ def _backoff(attempt: int) -> float:
     return RETRY_BACKOFF[min(attempt - 1, len(RETRY_BACKOFF) - 1)]
 
 
+def _is_transient_connection_error(error: BaseException) -> bool:
+    """An aborted/dropped connection before any reply arrived.
+
+    Windows 10053 ("connection aborted by the software in your host
+    machine"), resets and DNS hiccups clear on a fresh attempt in a second
+    or two, exactly like a 429/503. They must not fail the whole request on
+    the first try -- doing so killed full-page image translation (and, with
+    it, successive page reading) on a single dropped socket. Timeouts stay
+    non-retryable here: a request that already waited out its timeout would
+    only compound the wait.
+    """
+    return isinstance(error, requests.ConnectionError)
+
+
 def _validate_finish_reason(finish_reason: str | None) -> None:
     if finish_reason == "STOP":
         return
@@ -193,7 +207,11 @@ def translate(
                             timeout=TIMEOUT)
         except requests.RequestException as e:
             # Already slow (connect/read timeout): retrying would compound it.
+            # A dropped connection is different: it failed fast and the next
+            # attempt usually goes straight through.
             last = e
+            if _is_transient_connection_error(e):
+                continue
             break
 
         if r.status_code == 404:
@@ -244,6 +262,8 @@ def stream_translate(
                 timeout=TIMEOUT, stream=True)
         except requests.RequestException as error:
             last = error
+            if _is_transient_connection_error(error):
+                continue
             break
 
         if response.status_code == 404:
@@ -288,6 +308,14 @@ def stream_translate(
                     if delta:
                         received_text = True
                         yield delta
+        except requests.RequestException as error:
+            # Dropped mid-stream before any text reached the reader: a
+            # fresh attempt replays nothing, so it is safe to retry. After
+            # text was yielded, replaying would duplicate it -- surface it.
+            if received_text or not _is_transient_connection_error(error):
+                raise
+            last = error
+            continue
         finally:
             response.close()
         if pending_usage:
@@ -354,6 +382,8 @@ def translate_image(
                 url, headers=_auth(api_key), json=payload, timeout=IMAGE_TIMEOUT)
         except requests.RequestException as error:
             last = error
+            if _is_transient_connection_error(error):
+                continue
             break
 
         if response.status_code == 404:
@@ -418,6 +448,8 @@ def stream_translate_image(
                 timeout=IMAGE_TIMEOUT, stream=True)
         except requests.RequestException as error:
             last = error
+            if _is_transient_connection_error(error):
+                continue
             break
 
         if response.status_code == 404:
@@ -461,6 +493,11 @@ def stream_translate_image(
                     if delta:
                         received_text = True
                         yield delta
+        except requests.RequestException as error:
+            if received_text or not _is_transient_connection_error(error):
+                raise
+            last = error
+            continue
         finally:
             response.close()
         if pending_usage:
