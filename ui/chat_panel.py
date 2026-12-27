@@ -460,13 +460,6 @@ class ChatPanel(QWidget):
             self._messages.append(message)
             self._routed_message_indexes.add(len(self._messages) - 1)
 
-    @staticmethod
-    def _is_translation_badge_text(text: str) -> bool:
-        badge = text.strip()
-        return bool(
-            badge and "\n" not in badge and len(badge) <= 90
-            and re.search(r"·\s*\d+(?:\.\d+)?s$", badge))
-
     def show_translation_pending(self, source_text: str = "") -> None:
         self._forget_routed_translations()
         self._routed_speech_text = ""
@@ -487,7 +480,9 @@ class ChatPanel(QWidget):
         if not translated:
             return
         self.set_translation_context(translated)
-        content = f"*{badge.strip()}*\n\n{translated}" if badge.strip() else translated
+        # The model badge stays out of the chat transcript entirely (the
+        # main window already shows model/usage in its readout).
+        content = translated
         index = self._translation_entry_index
         if index is not None and 0 <= index < len(self._entries):
             self._entries[index] = ("translation", content)
@@ -507,40 +502,69 @@ class ChatPanel(QWidget):
         self._capture_routed_translation_span()
         self._update_explain_button_state()
 
-    def _capture_routed_translation_span(self) -> None:
-        """Remember where the latest routed translation sits in the document.
+    @staticmethod
+    def _document_segments(blocks):
+        """Split transcript blocks into entries by heading or separator.
 
-        The popup highlights by speech-text offsets; mapping them onto this
-        transcript needs the document position of the translation's first
-        block and the exact block text the offsets count over.
+        Routed translations render bare (no heading/badge), set off only by
+        the "---" separator between entries, which Qt shows as one empty
+        block. Headed entries (You/Chat/Error) start at their heading; a
+        plain run after a separator is its own assistant segment.
         """
-        self._routed_speech_text = ""
-        self._routed_speech_document_start = None
-        document = self.transcript.document()
+        markers = {
+            "You": "user",
+            "Chat": "assistant",
+            "Chat (incomplete)": "incomplete",
+            "Error": "error",
+        }
+        segments = []
+        current = None
+        for block in blocks:
+            text = block.text().strip()
+            if text in markers:
+                current = {
+                    "role": markers[text],
+                    "heading": block,
+                    "blocks": [],
+                }
+                segments.append(current)
+                continue
+            if not text:
+                current = None
+                continue
+            if current is None:
+                current = {"role": "assistant", "heading": None, "blocks": []}
+                segments.append(current)
+            current["blocks"].append(block)
+        return [s for s in segments if s["blocks"]]
+
+    @classmethod
+    def _transcript_blocks(cls, document):
         blocks = []
         block = document.begin()
         while block.isValid():
             blocks.append(block)
             block = block.next()
-        markers = {"You", "Chat", "Translation", "Chat (incomplete)", "Error"}
-        heading = next(
-            (i for i in range(len(blocks) - 1, -1, -1)
-             if blocks[i].text().strip() == "Translation"),
-            None,
-        )
-        if heading is None:
+        return blocks
+
+    def _capture_routed_translation_span(self) -> None:
+        """Remember where the latest routed translation sits in the document.
+
+        The popup highlights by document offsets; mapping them onto this
+        transcript needs the document position of the translation's first
+        block and the exact block text the offsets count over. Routed
+        translations are the heading-less segments.
+        """
+        self._routed_speech_text = ""
+        self._routed_speech_document_start = None
+        blocks = self._transcript_blocks(self.transcript.document())
+        plain = [
+            segment for segment in self._document_segments(blocks)
+            if segment["heading"] is None
+        ]
+        if not plain:
             return
-        collected = []
-        for block in blocks[heading + 1:]:
-            if block.text().strip() in markers:
-                break
-            if not block.text().strip():
-                continue
-            if not collected and self._is_translation_badge_text(block.text()):
-                continue
-            collected.append(block)
-        if not collected:
-            return
+        collected = plain[-1]["blocks"]
         self._routed_speech_document_start = collected[0].position()
         self._routed_speech_text = "\n".join(b.text() for b in collected)
 
@@ -1140,10 +1164,12 @@ class ChatPanel(QWidget):
                 blocks.append(f"**You**\n\n{content}")
             elif role == "assistant":
                 blocks.append(f"**Chat**\n\n{text}")
-            elif role == "translation":
-                blocks.append(f"**Translation**\n\n{text}")
-            elif role == "translation-pending":
-                blocks.append(f"**Translation**\n\n_{text}_")
+            elif role in ("translation", "translation-pending"):
+                # No heading or model badge: the routed translation is shown
+                # bare, set off from neighbouring entries only by the
+                # separator. Speech/message segmentation splits on those
+                # separators (see _document_segments).
+                blocks.append(f"_{text}_" if role == "translation-pending" else text)
             elif role == "incomplete":
                 blocks.append(f"**Chat (incomplete)**\n\n{text}")
             else:
@@ -1254,46 +1280,28 @@ class ChatPanel(QWidget):
         document = self.transcript.document()
         cursor = QTextCursor(document)
         cursor.setPosition(max(0, min(position, document.characterCount() - 1)))
-        blocks = []
-        block = document.begin()
-        while block.isValid():
-            blocks.append(block)
-            block = block.next()
-
-        markers = {
-            "You": "user",
-            "Chat": "assistant",
-            "Translation": "assistant",
-            "Chat (incomplete)": "incomplete",
-            "Error": "error",
-        }
-        clicked_index = cursor.block().blockNumber()
-        marker_index = next(
-            (index for index in range(clicked_index, -1, -1)
-             if blocks[index].text().strip() in markers),
-            None,
-        )
-        if marker_index is None:
+        blocks = self._transcript_blocks(document)
+        clicked_number = cursor.block().blockNumber()
+        segments = self._document_segments(blocks)
+        # The segment containing the clicked block (its heading counts as
+        # inside); a click on a separator belongs to the previous segment.
+        chosen = None
+        for segment in segments:
+            numbers = [b.blockNumber() for b in segment["blocks"]]
+            if segment["heading"] is not None:
+                numbers.append(segment["heading"].blockNumber())
+            if clicked_number in numbers:
+                chosen = segment
+                break
+            if segment["blocks"] and segment["blocks"][-1].blockNumber() < clicked_number:
+                chosen = segment
+        if chosen is None:
             return None
-        marker = blocks[marker_index]
-        role = markers[marker.text().strip()]
-        content_blocks = []
-        for block in blocks[marker_index + 1:]:
-            if block.text().strip() in markers:
-                break
-            content_blocks.append(block)
-        if marker.text().strip() == "Translation":
-            # A routed translation starts with the popup's badge line
-            # ("✦ gemini-3.5-flash-lite · 2.6s"). It is decoration for the
-            # eye, not text to read aloud: drop it from the speech blocks
-            # so clicks and Read-aloud start at the translation itself.
-            for position, block in enumerate(content_blocks):
-                if not block.text().strip():
-                    continue
-                if self._is_translation_badge_text(block.text()):
-                    del content_blocks[position]
-                break
-        return role, marker.position(), cursor, content_blocks
+        heading = chosen["heading"]
+        marker_position = (
+            heading.position() if heading is not None
+            else chosen["blocks"][0].position())
+        return chosen["role"], marker_position, cursor, chosen["blocks"]
 
     def _on_transcript_background_clicked(self, position: int) -> None:
         self._toggle_message_speech(position)
@@ -1478,21 +1486,12 @@ class ChatPanel(QWidget):
         worker.start()
 
     def _read_latest_chat_aloud(self) -> None:
-        blocks = []
-        block = self.transcript.document().begin()
-        while block.isValid():
-            blocks.append(block)
-            block = block.next()
-        for index in range(len(blocks) - 1, -1, -1):
-            if blocks[index].text().strip() in {"Chat", "Translation"}:
-                for content_block in blocks[index + 1:]:
-                    if content_block.text().strip() in {
-                            "You", "Chat", "Translation", "Error"}:
-                        break
-                    if content_block.text().strip():
-                        self._start_speech_from_position(
-                            content_block.position())
-                        return
+        blocks = self._transcript_blocks(self.transcript.document())
+        for segment in reversed(self._document_segments(blocks)):
+            if segment["role"] == "assistant" and segment["blocks"]:
+                self._start_speech_from_position(
+                    segment["blocks"][0].position())
+                return
 
     def _on_speech_segment_ready(self, index: int, path: str) -> None:
         worker = self.sender()
