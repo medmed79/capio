@@ -12,6 +12,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QTextCharFormat,
     QTextCursor,
+    QTextFormat,
     QWheelEvent,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -646,7 +647,10 @@ class ChatPanel(QWidget):
             return
         collected = plain[-1]["blocks"]
         self._routed_speech_document_start = collected[0].position()
-        self._routed_speech_text = "\n".join(b.text() for b in collected)
+        # Same-length blanking as _speech_block_text: routed prefetch and
+        # highlight offsets see code blocks as spaces, like the popup.
+        self._routed_speech_text = "\n".join(
+            self._speech_block_text(b) for b in collected)
 
     def highlight_routed_speech_range(self, start: int, end: int) -> None:
         """Mirror the popup's spoken-word highlight onto the translation."""
@@ -1393,6 +1397,28 @@ class ChatPanel(QWidget):
     def _on_transcript_background_clicked(self, position: int) -> None:
         self._toggle_message_speech(position)
 
+    @staticmethod
+    def _speech_block_text(block) -> str:
+        """Block text as it should be spoken, mirroring the popup.
+
+        Code fences (LilyPond/LaTeX listings in translations) and
+        fixed-pitch runs become spaces of the same length, so TTS skips
+        them while document offsets stay aligned for highlighting.
+        """
+        if block.blockFormat().hasProperty(
+                QTextFormat.Property.BlockCodeFence):
+            return " " * len(block.text())
+        parts = []
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            text = fragment.text()
+            parts.append(
+                " " * len(text)
+                if fragment.charFormat().fontFixedPitch() else text)
+            iterator += 1
+        return "".join(parts)
+
     def _start_speech_from_position(
         self, position: int, *, whole_message: bool = False,
         resume: bool = False,
@@ -1420,22 +1446,29 @@ class ChatPanel(QWidget):
             block.position() == clicked_block.position()
             for block in content_blocks
         )
+        clicked_speech_text = self._speech_block_text(clicked_block)
+        if clicked_in_content and not clicked_speech_text.strip():
+            # Clicked inside a code block: nothing speakable there, so
+            # read the message from its first speakable block instead of
+            # doing nothing.
+            whole_message = True
 
         # A click on the "You"/"Chat" header or on the blank line around it is
         # still inside the message area: read the whole message from its first
         # sentence. Only a click on a word starts from that word.
         if whole_message or not clicked_in_content:
             readable_blocks = [
-                block for block in content_blocks if block.text().strip()
+                block for block in content_blocks
+                if self._speech_block_text(block).strip()
             ]
             if not readable_blocks:
                 return
             first_block = readable_blocks[0]
-            first_text = first_block.text()
+            first_text = self._speech_block_text(first_block)
             leading_whitespace = len(first_text) - len(first_text.lstrip())
             speech_text = "\n".join(
                 [first_text[leading_whitespace:]]
-                + [block.text() for block in readable_blocks[1:]]
+                + [self._speech_block_text(block) for block in readable_blocks[1:]]
             )
             document_start = (
                 first_block.position()
@@ -1443,7 +1476,7 @@ class ChatPanel(QWidget):
             )
             start = speech_start_offset(speech_text, 0)
         else:
-            clicked_text = clicked_block.text()
+            clicked_text = clicked_speech_text
             text_position = qt_to_python_position(
                 clicked_text, cursor.positionInBlock())
             start = speech_start_offset(clicked_text, text_position)
@@ -1452,10 +1485,10 @@ class ChatPanel(QWidget):
             readable_blocks = [
                 clicked_text[start:]
             ] + [
-                block.text()
+                self._speech_block_text(block)
                 for block in content_blocks
                 if block.position() > clicked_block.position()
-                and block.text().strip()
+                and self._speech_block_text(block).strip()
             ]
             speech_text = "\n".join(readable_blocks)
             document_start = (
