@@ -246,7 +246,12 @@ CONTINUOUS_FIRST_CHUNK_LENGTH = 240
 MAX_CHUNK_LENGTH = 1200
 MAX_PARALLEL_SEGMENTS = 3
 CONTINUOUS_PREFETCH_SEGMENTS = 2
-EDGE_TTS_429_RETRY_DELAYS = (1.0, 3.0)
+# An Edge 429 window (per-IP/request-rate throttling) usually clears over
+# tens of seconds, not the few seconds the old (1s, 3s) schedule covered:
+# readers hit the giving-up message while a slightly longer wait would have
+# succeeded on its own. Back off up to ~67s total across five retries, then
+# still fail with the same actionable message instead of hanging forever.
+EDGE_TTS_429_RETRY_DELAYS = (2.0, 5.0, 10.0, 20.0, 30.0)
 # Empty Edge responses are normally a momentary service hiccup; a short retry
 # usually succeeds and keeps the reader from ever seeing a "no audio" error.
 EDGE_TTS_NO_AUDIO_RETRY_DELAYS = (0.5, 1.5)
