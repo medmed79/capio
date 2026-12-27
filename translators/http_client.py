@@ -98,6 +98,10 @@ class _Cancellation:
         self.connections = []
         self.sockets = []
         self.processes = []
+        # One session per scope: chunked translations issue several
+        # sequential requests under a single scope, and reusing the pooled
+        # connection saves a fresh DNS+TCP+TLS handshake (~0.2s) per chunk.
+        self.session = None
         self.thread = threading.Thread(target=self._watch, daemon=True)
 
     def check(self):
@@ -147,6 +151,12 @@ def cancellation_scope(cancelled):
     finally:
         scope.stopped.set()
         scope.thread.join(timeout=0.2)
+        if scope.session is not None:
+            try:
+                scope.session.close()
+            except Exception:
+                pass
+            scope.session = None
         _SCOPE.reset(token)
 
 
@@ -208,37 +218,48 @@ def request(method, url, **kwargs):
     timeout = kwargs.get("timeout", 20)
     if isinstance(timeout, (int, float)):
         kwargs["timeout"] = (min(10, timeout), timeout)
-    with _requests.Session() as session:
+    session = scope.session
+    if session is None:
+        session = _requests.Session()
         adapter = _adapter(scope)
         session.mount("http://", adapter)
         session.mount("https://", adapter)
+        scope.session = session
+    try:
+        response = session.request(method, url, **kwargs)
+    except Exception:
+        # A broken pooled connection must not poison the next request in
+        # this scope: drop the session so it is rebuilt fresh.
         try:
-            response = session.request(method, url, **kwargs)
+            session.close()
+        except Exception:
+            pass
+        if scope.session is session:
+            scope.session = None
+        scope.check()
+        raise
+    original_iter_content = response.iter_content
+
+    def iter_content(*args, **content_kwargs):
+        try:
+            yield from original_iter_content(*args, **content_kwargs)
         except Exception:
             scope.check()
             raise
-        original_iter_content = response.iter_content
 
-        def iter_content(*args, **content_kwargs):
-            try:
-                yield from original_iter_content(*args, **content_kwargs)
-            except Exception:
-                scope.check()
-                raise
-
-        response.iter_content = iter_content
-        # HTTP/1.0 can detach the connection's socket after headers. Retain the
-        # response's socket as well so a stalled body remains cancellable.
-        raw_socket = getattr(getattr(getattr(getattr(response.raw, "_fp", None), "fp", None), "raw", None), "_sock", None)
-        if raw_socket is not None:
-            with scope.lock:
-                scope.sockets.append(raw_socket)
-        try:
-            scope.check()
-        except RequestCancelled:
-            response.close()
-            raise
-        return response
+    response.iter_content = iter_content
+    # HTTP/1.0 can detach the connection's socket after headers. Retain the
+    # response's socket as well so a stalled body remains cancellable.
+    raw_socket = getattr(getattr(getattr(getattr(response.raw, "_fp", None), "fp", None), "raw", None), "_sock", None)
+    if raw_socket is not None:
+        with scope.lock:
+            scope.sockets.append(raw_socket)
+    try:
+        scope.check()
+    except RequestCancelled:
+        response.close()
+        raise
+    return response
 
 
 def get(url, **kwargs):

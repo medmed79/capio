@@ -1099,6 +1099,7 @@ class MainWindow(QMainWindow):
         self._apply_startup_geometry()
 
         QTimer.singleShot(400, self._warm_ocr)
+        QTimer.singleShot(600, self._warm_translation_stack)
         QTimer.singleShot(0, self._restore_session)
         QTimer.singleShot(0, self._restore_chat_dock_visibility)
 
@@ -4000,6 +4001,34 @@ class MainWindow(QMainWindow):
         def job():
             try:
                 self.ocrWarmed.emit(ocr.is_available())
+            except Exception:
+                pass
+        threading.Thread(target=job, daemon=True).start()
+
+    def _warm_translation_stack(self) -> None:
+        """Pre-import the translation stack off the first-translation path.
+
+        The worker thread otherwise pays lazy-import costs (chain, its
+        providers, langdetect's first profile load) inside the user's
+        first "Translating…" wait. Warming them on a daemon thread right
+        after the window shows overlaps that cost with reading time.
+        """
+        import threading
+        def job():
+            try:
+                from translators import chain  # noqa: F401
+                import langdetect
+                langdetect.detect("warm up")
+            except Exception:
+                pass
+            try:
+                import socket
+                import ssl
+                with socket.create_connection(
+                        ("generativelanguage.googleapis.com", 443),
+                        timeout=3) as sock:
+                    ssl.create_default_context().wrap_socket(
+                        sock, server_hostname="generativelanguage.googleapis.com")
             except Exception:
                 pass
         threading.Thread(target=job, daemon=True).start()
