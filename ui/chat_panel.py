@@ -191,6 +191,7 @@ class ChatPanel(QWidget):
         # popup's word highlight while successive reading speaks it.
         self._routed_speech_text = ""
         self._routed_speech_document_start: int | None = None
+        self._routed_highlight_cursor = 0
         self._theme_colors: dict[str, str] | None = None
         try:
             self._chat_font_size = float(
@@ -649,6 +650,7 @@ class ChatPanel(QWidget):
             return
         collected = plain[-1]["blocks"]
         self._routed_speech_document_start = collected[0].position()
+        self._routed_highlight_cursor = 0
         # Same-length blanking as _speech_block_text: routed prefetch and
         # highlight offsets see code blocks as spaces, like the popup.
         self._routed_speech_text = "\n".join(
@@ -665,18 +667,20 @@ class ChatPanel(QWidget):
         start = max(0, min(int(start), len(text)))
         end = max(start, min(int(end), len(text)))
         if word:
-            # Anchor on the word itself: chat and popup renderings differ
-            # in length around math/code, so raw offsets drift after the
-            # first example. Pick the occurrence nearest the expected
-            # offset (highlights arrive monotonically while reading).
-            occurrences = []
-            index = text.find(word)
-            while index != -1:
-                occurrences.append(index)
-                index = text.find(word, index + 1)
-            if occurrences:
-                start = min(occurrences, key=lambda pos: abs(pos - start))
-                end = start + len(word)
+            # Anchor on the word itself, sequentially: chat and popup
+            # renderings differ in length around math/code, so raw offsets
+            # drift after the first example. Highlights arrive in reading
+            # order, so take the first occurrence at/after the previous
+            # highlighted word -- repeated words ("accord", "les"...)
+            # then advance occurrence by occurrence instead of snapping
+            # back to the nearest one and desynchronizing.
+            cursor_from = self._routed_highlight_cursor
+            found = text.find(word, cursor_from)
+            if found == -1:
+                found = text.find(word)
+            if found != -1:
+                start, end = found, found + len(word)
+                self._routed_highlight_cursor = end
         cursor = QTextCursor(self.transcript.document())
         cursor.setPosition(
             self._routed_speech_document_start
@@ -1470,11 +1474,14 @@ class ChatPanel(QWidget):
         self._toggle_message_speech(position)
 
     _CODE_STRONG_RE = re.compile(
-        r"(^|\s)(clef\s+\w+|key\s+[\w#]+\s+(major|minor)|timeSignatureFraction"
-        r"|set\s+Staff\.|<<|>>|\\(relative|clef|key|time|set|new|context)\b)")
+        r"(^|[\s\\])(clef\s+\w+|key\s+[\w#]+\s+(major|minor)|timeSignatureFraction"
+        r"|set\s+Staff\.|newstaffsystem|newmsig|setclef|meterfrac|begin"
+        r"|<<|>>|\\(relative|clef|key|time|set|new|context|meter|notes|enotes)\b)")
     _CODE_TOKEN_RE = re.compile(
         r"^([a-g](?:isis|eses|is|es|s)?[,']*\d*|[<>()\[\]{}|\\/+.:=-]+"
-        r"|\d+/\d+|clef|bass|treble|major|minor|key|set|Staff\.[\w.]+)$")
+        r"|\d+/\d+|clef|bass|treble|major|minor|key|set|Staff\.[\w.]+"
+        r"|\\?(?:newstaffsystem|newmsig|setclef|meterfrac|meter|notes|enotes"
+        r"|znotes|ibbl|clef|key|begin|end|carry|bar)[\w{}()]*)$")
 
     @classmethod
     def _looks_like_code_block(cls, text: str) -> bool:

@@ -190,6 +190,17 @@ _INLINE_MUSIC_ENV = re.compile(
     r"\\begin\{\s*(music\w*)\s*\}(.*?)\\end\{\s*\1\s*\}",
     re.IGNORECASE | re.DOTALL,
 )
+# Bare LilyPond command runs written as plain prose lines, e.g.
+# "\newstaffsystem \clef(treble) \meter{c} \note{G}{4} ...". Two or more
+# of these backslash commands in one paragraph mark a music example that
+# rendering must fence (visible, silent) instead of flattening into prose
+# the TTS then reads aloud word by word.
+_MUSIC_COMMAND = re.compile(
+    r"\\(?:newstaffsystem|staffsystem|newmsig|setclef|meterfrac|meter|"
+    r"notes|enotes|znotes|ibbl|qb|appoggiatura|hardspace|nobreakspace|"
+    r"setclearance|setname|clef|oldline|line)\b",
+    re.IGNORECASE,
+)
 _CODE_FENCE = re.compile(r"```([^\n`]*)\n.*?```", re.DOTALL)
 _FRAGMENTED_MUSIC_MIN_ROWS = 12
 _MATH_DELIMITED = re.compile(r"(?<!\\)\$+[^$\n]*[=<>^_][^$\n]*\$+")
@@ -684,6 +695,25 @@ def normalize_latex_output(text: str, *, preserve_math: bool = False) -> str:
         return "\n\n```music\n" + "\n".join(lines) + "\n```\n\n"
 
     text = _INLINE_MUSIC_ENV.sub(render_inline_music_env, text)
+
+    def fence_bare_music_paragraphs(segment: str) -> str:
+        paragraphs = re.split(r"\n\s*\n", segment)
+        fenced = []
+        for paragraph in paragraphs:
+            commands = _MUSIC_COMMAND.findall(paragraph)
+            if len(commands) >= 2:
+                fenced.append(f"```music\n{paragraph.strip()}\n```")
+            else:
+                fenced.append(paragraph)
+        return "\n\n".join(fenced)
+
+    # Fence bare LilyPond paragraphs outside existing code fences, so both
+    # windows show them as examples and speech skips them wholesale.
+    fence_parts = re.split(r"(```.*?```)", text, flags=re.DOTALL)
+    text = "".join(
+        part if index % 2 else fence_bare_music_paragraphs(part)
+        for index, part in enumerate(fence_parts)
+    )
     if preserve_math:
         text = _preserve_math_dollars(text)
     else:
