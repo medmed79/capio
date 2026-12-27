@@ -3779,7 +3779,12 @@ class TranslatePopup(QDialog):
 
     def _start_speech_prefetch(self) -> None:
         self._speech_prefetch_timer.stop()
-        if (not self.isVisible() or not self.chat_panel.isHidden()
+        # A chat-routed popup is hidden by design, but its translation is
+        # exactly what the user will ask the chat panel to read aloud --
+        # prefetching its speech into the cache is what makes that click
+        # start instantly instead of waiting on a fresh synthesis.
+        if ((not self.isVisible() and not getattr(self, "_chat_routed", False))
+                or not self.chat_panel.isHidden()
                 or self._speech_text_override is not None or self._speech_active):
             return
         raw = self._speech_text_from_document(self.result.document())

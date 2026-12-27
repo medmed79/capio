@@ -196,6 +196,8 @@ class ChatPanel(QWidget):
             self._chat_font_size = 12.0
         self._chat_font_size = min(30.0, max(8.0, self._chat_font_size))
         self._speech_worker: SpeechWorker | None = None
+        self._speech_prefetch_worker: SpeechWorker | None = None
+        self._speech_prefetch_workers: list[SpeechWorker] = []
         # Set by the reader window: invoked when this panel (re)starts
         # playback so popup/successive voices stop instead of overlapping.
         self._speech_started_callback = None
@@ -461,6 +463,7 @@ class ChatPanel(QWidget):
             self._routed_message_indexes.add(len(self._messages) - 1)
 
     def show_translation_pending(self, source_text: str = "") -> None:
+        self._cancel_routed_speech_prefetch()
         self._forget_routed_translations()
         self._routed_speech_text = ""
         self._routed_speech_document_start = None
@@ -500,7 +503,81 @@ class ChatPanel(QWidget):
         self._routed_message_indexes.add(len(self._messages) - 1)
         self._render()
         self._capture_routed_translation_span()
+        self._schedule_routed_speech_prefetch()
         self._update_explain_button_state()
+
+    def _schedule_routed_speech_prefetch(self) -> None:
+        """Synthesize the routed translation into the disk cache now.
+
+        Clicking the translation (or Read aloud) then plays from cache --
+        near-instant -- instead of waiting seconds for a fresh Edge
+        synthesis round-trip. Mirrors the popup's own prefetch parameters
+        (same voice/rate/language the click handler would use), so the
+        cache key matches exactly.
+        """
+        text = self._routed_speech_text.strip()
+        if not text or len(text) > 8000:
+            return
+        settings = dict(self._settings_provider())
+        engine = str(settings.get("speech_engine", "edge"))
+        api_key = str(settings.get("gemini_key") or "")
+        if not speech_available(engine, api_key):
+            return
+        self._cancel_routed_speech_prefetch()
+        target_language = str(settings.get("target_language", "ar"))
+        response_language = str(
+            settings.get("chat_reply_language", target_language)
+            if settings.get("chat_reply_language_only", False)
+            else target_language
+        )
+        latin_only = bool(
+            settings.get("speech_latin_only", False)
+            and response_language.casefold().split("-", 1)[0] == "ar"
+        )
+        configured_voice = settings.get("speech_voice")
+        worker = SpeechWorker(
+            text,
+            self,
+            rate=DEFAULT_SPEECH_RATE,
+            voice=(
+                configured_voice
+                if isinstance(configured_voice, str) and configured_voice
+                else ARABIC_VOICE
+            ),
+            automatic_voice=bool(settings.get("automatic_speech_voice", False)),
+            target_language=response_language,
+            fast=True,
+            continuous_stream=True,
+            stream_audio=False,
+            prefetch_only=True,
+            read_latin_words=bool(settings.get("speech_read_latin_words", False)),
+            latin_only=latin_only,
+            glossary=learn_latin_pairs(text) if latin_only else None,
+            engine=engine,
+            gemini_api_key=api_key,
+            gemini_voice=str(settings.get("gemini_tts_voice") or "Kore"),
+        )
+        self._speech_prefetch_worker = worker
+        self._speech_prefetch_workers.append(worker)
+        worker.finished.connect(self._on_routed_speech_prefetch_finished)
+        worker.start()
+
+    def _cancel_routed_speech_prefetch(self) -> None:
+        worker = self._speech_prefetch_worker
+        self._speech_prefetch_worker = None
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+
+    def _on_routed_speech_prefetch_finished(self) -> None:
+        worker = self.sender()
+        if not isinstance(worker, SpeechWorker):
+            return
+        if worker in self._speech_prefetch_workers:
+            self._speech_prefetch_workers.remove(worker)
+        if worker is self._speech_prefetch_worker:
+            self._speech_prefetch_worker = None
+        worker.cleanup_output()
+        worker.deleteLater()
 
     @staticmethod
     def _document_segments(blocks):
@@ -1109,6 +1186,7 @@ class ChatPanel(QWidget):
         if self._worker is not None or self._streaming_active:
             return
         self._stop_speech()
+        self._cancel_routed_speech_prefetch()
         self._messages.clear()
         self._entries.clear()
         self.transcript.clear()
