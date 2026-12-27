@@ -26,9 +26,9 @@ else:
     if str(APP_DIR) not in sys.path:
         sys.path.insert(0, str(APP_DIR))
 
-from config.console import hide_standalone_console
+from config.console import minimize_standalone_console
 
-hide_standalone_console()
+minimize_standalone_console()
 
 # Right-clicking "Settings" must never run this on a system Python that lacks
 # PySide6/PyMuPDF — that is why the float launcher used to fail to start.
@@ -64,14 +64,47 @@ from PySide6.QtWidgets import (
 )
 
 from config.settings import SettingsLoadError, load, save
-from popup.translate_popup import TranslatePopup, retain_live_popups
+from config.version import APP_VERSION
 from ui.file_drop import local_document_paths
+
+
+# popup.translate_popup pulls in QtMultimedia, edge_tts/aiohttp and requests
+# and is only needed once the user first selects text to translate. Load it
+# lazily so the floating button appears first; module __getattr__ keeps
+# `main_02.TranslatePopup` working for callers (and tests) expecting the name.
+def _load_translate_popup():
+    from popup.translate_popup import TranslatePopup as _cls
+    globals()["TranslatePopup"] = _cls
+    return _cls
+
+
+def __getattr__(name):
+    if name == "TranslatePopup":
+        return _load_translate_popup()
+    if name == "retain_live_popups":
+        from popup.translate_popup import retain_live_popups as _fn
+        globals()["retain_live_popups"] = _fn
+        return _fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _retain_live_popups(popups, include_hidden=False):
+    if not popups:
+        return []  # nothing to filter; don't import the popup module for it
+    return __getattr__("retain_live_popups")(popups, include_hidden=include_hidden)
 from ui.theme import THEMES, theme_colors
 
 log = get_logger("float")
 
 
 def _floating_app_icon() -> QIcon:
+    from config.app_icon import ICON_FLOAT, load_icon
+
+    # Prefer the packaged .ico so the button, tray and taskbar match the .exe.
+    packaged = load_icon(ICON_FLOAT)
+    if packaged is not None:
+        return packaged
+
     master = QPixmap(256, 256)
     master.fill(Qt.GlobalColor.transparent)
     painter = QPainter(master)
@@ -754,7 +787,7 @@ class FloatButton(QDialog):
         return handled
 
     def _restore_latest_popup(self) -> None:
-        self.popups = retain_live_popups(self.popups)
+        self.popups = _retain_live_popups(self.popups)
         visible = [popup for popup in self.popups if popup.isVisible()]
         if not visible:
             self.raise_()
@@ -867,6 +900,9 @@ class FloatButton(QDialog):
                 APP_DIR / "Capio.exe",
                 APP_DIR / "HarmonyTranslatorReader.exe",
                 APP_DIR / "HarmonyTranslator.exe",
+                # Onedir fast-start layout: dist\<App>\<App>.exe side by side.
+                APP_DIR / "CapioReader" / "CapioReader.exe",
+                APP_DIR.parent / "CapioReader" / "CapioReader.exe",
             )
             executable = next(
                 (path for path in candidates if path.is_file()), None)
@@ -1015,12 +1051,11 @@ class FloatButton(QDialog):
             ocr_langs = ocr_module.languages_for(
                 str(self.settings.get("float_source_language", "auto")))
             _log("ocr: reading…")
-        self.popups = retain_live_popups(self.popups)
+        self.popups = _retain_live_popups(self.popups)
         for p in self.popups:
             if not getattr(p, "_pinned", False):
                 p.close()
-        from popup.translate_popup import TranslatePopup
-        popup = TranslatePopup(self._popup_settings(), pil_image=clean,
+        popup = _load_translate_popup()(self._popup_settings(), pil_image=clean,
                                ocr_langs=ocr_langs, parent=None,
                                floating_language_controls=True,
                                float_language_preferences=True,
@@ -1330,7 +1365,7 @@ class FloatButton(QDialog):
     def _quit(self) -> None:
         """Real quit: pinned popups used to keep an invisible process alive."""
         log.info("floating translator quitting")
-        self.popups = retain_live_popups(self.popups, include_hidden=True)
+        self.popups = _retain_live_popups(self.popups, include_hidden=True)
         for p in list(self.popups):
             try:
                 p.close()
@@ -1372,9 +1407,12 @@ def main():
     setup_logging(stream=True)
     from translators import usage
     usage.start_session()
-    _prune_shared_speech_cache()
     app = QApplication(sys.argv)
     app.setApplicationName("Capio")
+    app.setApplicationVersion(APP_VERSION)
+    log.info("Capio V%s floating translator; app directory: %s", APP_VERSION, APP_DIR)
+    from popup.speech_temp import start_speech_cleanup, stop_speech_cleanup
+    app.aboutToQuit.connect(stop_speech_cleanup)
     app.setWindowIcon(_floating_app_icon())
     try:
         w = FloatButton()
@@ -1389,6 +1427,9 @@ def main():
     w.show()
     w.raise_()
     w.activateWindow()
+    # Background from here on: the janitor's first step imports speech_worker
+    # and prunes the shared speech cache, off the startup path.
+    start_speech_cleanup(_prune_shared_speech_cache)
     log.info("floating translator started (frozen=%s)", getattr(sys, "frozen", False))
     sys.exit(app.exec())
 

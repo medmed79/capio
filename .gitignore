@@ -39,6 +39,9 @@ harmony_tts_cache/
 build/
 dist/
 *.spec.bak
+# Built executables copied to the project root (rebuild instead of uploading)
+/CapioReader.exe
+/CapioFloat.exe
 
 # Local test and profiling artifacts
 _probe*.py

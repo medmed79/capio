@@ -117,16 +117,28 @@ MUSIC_LATEX_RULES = (
     "Include only source content in the block; do not add explanatory words."
 )
 
+MATH_LATEX_RULES = (
+    "MATHEMATICS: Write every equation and mathematical expression — "
+    "variables, subscripts/superscripts, fractions, roots, sums, integrals, "
+    "limits, matrices, accents, Greek letters — in LaTeX: use inline "
+    "`$...$` or display `$$...$$` LaTeX, display alone on its own "
+    "paragraph (with `\\tag{n}` for a source equation number). Never "
+    "write pseudo-text such as `ezt`, "
+    "`sumn=0`, `hatA_n`, slash fractions `(a)/(b)`, or Unicode "
+    "super/subscripts instead of LaTeX; reconstruct the typeset grouping "
+    "when OCR/text extraction scrambled it, and translate only the "
+    "surrounding prose."
+)
+
 GENERAL_DOMAIN_RULES = (
     "Identify the subject from the supplied source and preserve its "
     "discipline-specific structure; do not introduce content or notation "
     "from an unrelated field. Keep source code, commands, identifiers, and "
     "their syntax intact in appropriately labeled fenced code blocks; do not "
     "reinterpret code as musical notes. Preserve mathematical and scientific "
-    "expressions with their original symbols, relationships, and structure, "
-    "using standard mathematical notation where needed; use inline `$...$` or "
-    "display `$$...$$` LaTeX when that best preserves an equation or "
-    "multi-line expression. Never put math or science in a `music` block. "
+    "expressions with their original symbols, relationships, and structure. "
+    f"{MATH_LATEX_RULES} "
+    "Never put math or science in a `music` block. "
     "Translate surrounding "
     "prose, not code or mathematical symbols. Apply music-specific notation "
     "rules only when the source is clearly a music-theory or music-performance "
@@ -386,10 +398,11 @@ def user_prompt(
         target = LANGUAGE_NAMES.get(target_language, "Arabic")
         source = LANGUAGE_NAMES.get(source_language, "the detected source language")
         music = music_domain_rules() if is_music_context(text) else ""
+        math = "" if is_music_context(text) else f"{MATH_LATEX_RULES} "
         return (
             f"Translate this passage from {source} into {target}. Follow the system's "
             f"translation and layout rules. {output_script_rule(target_language)} "
-            f"{music}\n\nSource passage:\n{text}"
+            f"{math}{music}\n\nSource passage:\n{text}"
         )
     source = LANGUAGE_NAMES.get(source_language, "the automatically detected language")
     target = LANGUAGE_NAMES.get(target_language, "Arabic")

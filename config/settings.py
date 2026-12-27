@@ -251,7 +251,7 @@ DEFAULTS = {
     "speech_rate_arabic": 1.0,
     "speech_rate_other": 1.0,
     "chat_speech_rate": 1.0,
-    "speech_voice": "fr-FR-VivienneMultilingualNeural",
+    "speech_voice": "ar-SA-ZariyahNeural",
     "automatic_speech_voice": False,
     "speech_read_latin_words": False,
     "speech_latin_only": False,
@@ -263,6 +263,7 @@ DEFAULTS = {
     "splitter_sizes": [],
     "thumbs_visible": False,
     "chat_dock_open": False,
+    "chat_translation_mode": False,
     "chat_dock_width": 360,
     "chat_dock_area": "right",
     "chat_composer_splitter_sizes": [],
@@ -282,15 +283,13 @@ DEFAULTS = {
 
 SETTINGS_PATH = Path.home() / ".harmony_translator.json"
 
-# Playback volume is deliberately not a setting. The OS mixer owns loudness,
-# and the user changes it outside Capio. Every new player therefore starts at
-# full scale instead of restoring an old app-level volume.
-PLAYBACK_VOLUME = 1.0
-
 
 def configure_playback_volume(audio_output) -> None:
-    """Keep app output at full scale so the OS mixer controls loudness."""
-    audio_output.setVolume(PLAYBACK_VOLUME)
+    """Leave volume and mute untouched; the user controls them in Windows.
+
+    Shared by the reader, floating popup and chat player. In particular, do
+    not restore a saved value or force full volume when creating a player.
+    """
 
 
 def _custom_providers_path() -> Path:

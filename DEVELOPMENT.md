@@ -8,7 +8,7 @@ Technical notes for contributors and maintainers.
 - `main_02.py` — floating translator entry point.
 - `reader/`, `popup/`, `translators/`, `ocr_providers/`, and `ui/` — application components.
 - `setup/` — bootstrap script and runtime dependency lists.
-- `tools/` — test runner and PyInstaller spec.
+- `tools/` - test runner, icon generator, and the PyInstaller specs/build script.
 - `tests/` — automated test suite.
 - `config/` — application logging configuration.
 
@@ -78,21 +78,36 @@ References: [PyMuPDF multiprocessing recipe](https://pymupdf.readthedocs.io/en/l
 [PyMuPDF threading FAQ](https://pymupdf.readthedocs.io/en/latest/faq/index.html#does-pymupdf-support-multi-threading),
 [Pixmap.samples_mv](https://pymupdf.readthedocs.io/en/latest/pixmap.html#Pixmap.samples_mv).
 
-## Build a single .exe (optional)
+## Build the two .exe files
 
-Use the checked-in spec file rather than a bare `--onefile` line. The spec is
-the only place that declares the `mss` and `pymupdf` shared libraries PyInstaller
-otherwise drops, and it excludes the packages that make a one-file build slow.
+Both entry points are packaged as standalone one-file executables:
 
 ```bat
-pip install pyinstaller
-pyinstaller tools\capio.spec
+powershell -ExecutionPolicy Bypass -File tools\build_exes.ps1
 ```
 
-Note what that spec actually builds: **`main_02.py`**, named
-**`CapioFloat`** — the floating translator, not the main reader. To
-build the reader instead, change the `["main_02.py"]` entry in
-`tools\capio.spec` to `["main.py"]` and update the `EXE` name accordingly.
+That script regenerates the icons (`tools\make_icons.py` -> `assets\*.ico`) and
+then runs one PyInstaller pass per spec:
+
+| entry point  | spec                        | output                 | icon                  |
+| ------------ | --------------------------- | ---------------------- | --------------------- |
+| `main.py`    | `tools\capio_reader.spec`   | `dist\CapioReader.exe` | `capio-reader.ico`    |
+| `main_02.py` | `tools\capio_float.spec`    | `dist\CapioFloat.exe`  | `capio-float.ico`     |
+
+Keep both `.exe` files in the same folder: the floating translator looks for
+`CapioReader.exe` beside itself when a document is dropped on it. Use the
+checked-in specs rather than a bare `--onefile` line — `tools\capio_build.py`
+is the only place that declares the `mss`/`pymupdf` shared libraries
+PyInstaller otherwise drops, and it excludes the packages that make a one-file
+build slow. The old `tools\capio.spec` still works and now produces the same
+`CapioFloat.exe` as `tools\capio_float.spec`.
+
+The icons are blue (reader) and orange (floating translator) so the two
+taskbar buttons stay distinguishable at 16 px. `config\app_icon.py` applies the
+`.ico` to the Qt application; do **not** call
+`SetCurrentProcessExplicitAppUserModelID()` there — on Windows 11 an
+AppUserModelID without a registered shortcut makes the taskbar button vanish
+altogether (verified with a minimal Qt window).
 
 ## Notes
 

@@ -206,15 +206,60 @@ _LATEX_MUSIC_LABEL = re.compile(
 )
 _LATEX_SYMBOLS = {
     "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ",
-    "epsilon": "ε", "theta": "θ", "lambda": "λ", "mu": "μ",
-    "pi": "π", "sigma": "σ", "phi": "φ", "omega": "ω",
-    "times": "×", "cdot": "·", "pm": "±", "le": "≤", "leq": "≤",
-    "ge": "≥", "geq": "≥", "neq": "≠", "approx": "≈", "infty": "∞",
-    "sum": "∑", "prod": "∏", "int": "∫", "partial": "∂",
+    "epsilon": "ε", "varepsilon": "ε", "zeta": "ζ", "eta": "η",
+    "theta": "θ", "vartheta": "ϑ", "iota": "ι", "kappa": "κ",
+    "lambda": "λ", "mu": "μ", "nu": "ν", "xi": "ξ", "pi": "π",
+    "varpi": "ϖ", "rho": "ρ", "varrho": "ϱ", "sigma": "σ",
+    "varsigma": "ς", "tau": "τ", "upsilon": "υ", "phi": "φ",
+    "varphi": "φ", "chi": "χ", "psi": "ψ", "omega": "ω",
+    "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ", "Lambda": "Λ",
+    "Xi": "Ξ", "Pi": "Π", "Sigma": "Σ", "Upsilon": "Υ",
+    "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+    "times": "×", "div": "÷", "cdot": "·", "pm": "±", "mp": "∓",
+    "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥",
+    "neq": "≠", "ne": "≠", "approx": "≈", "equiv": "≡",
+    "sim": "∼", "simeq": "≃", "cong": "≅", "propto": "∝",
+    "infty": "∞", "nabla": "∇", "angle": "∠", "triangle": "△",
+    "sum": "∑", "prod": "∏", "coprod": "∐", "int": "∫",
+    "iint": "∬", "oint": "∮", "partial": "∂",
+    "cup": "∪", "cap": "∩", "setminus": "∖", "emptyset": "∅",
+    "in": "∈", "notin": "∉", "ni": "∋",
+    "subset": "⊂", "supset": "⊃", "subseteq": "⊆", "supseteq": "⊇",
+    "forall": "∀", "exists": "∃", "neg": "¬",
+    "land": "∧", "lor": "∨", "bigcup": "⋃", "bigcap": "⋂",
     "to": "→", "rightarrow": "→", "leftarrow": "←",
-    "leftrightarrow": "↔", "degree": "°", "circ": "°",
+    "leftrightarrow": "↔", "uparrow": "↑", "downarrow": "↓",
+    "Rightarrow": "⇒", "Leftarrow": "⇐", "Leftrightarrow": "⇔",
+    "implies": "⇒", "iff": "⇔", "mapsto": "↦",
+    "degree": "°", "circ": "°", "prime": "′", "ell": "ℓ",
+    "hbar": "ℏ", "Re": "ℜ", "Im": "ℑ", "aleph": "ℵ",
+    "perp": "⊥", "parallel": "∥", "mid": "∣", "vert": "|",
+    "ast": "∗", "star": "⋆", "bullet": "•",
+    "cdots": "⋯", "vdots": "⋮", "ddots": "⋱",
+    "ldots": "…", "dots": "…",
     "flat": "♭", "sharp": "♯", "natural": "♮",
+    # Spacing/layout commands collapse to a space or nothing in speech text.
+    "quad": " ", "qquad": " ", "enspace": " ", "thinspace": " ",
+    "nobreakspace": " ", "displaystyle": "", "textstyle": "",
+    "scriptstyle": "", "limits": "", "nolimits": "",
+    "left": "", "right": "", "big": "", "Big": "", "bigg": "",
+    "Bigg": "", "hline": "", "toprule": "", "midrule": "",
+    "bottomrule": "", "bigskip": " ", "medskip": " ", "smallskip": " ",
 }
+# Scripts map only when EVERY character has a super/subscript form; otherwise
+# the caller keeps a readable ``_x`` / ``^x`` marker instead of silently
+# dropping braces and leaving the character on the baseline.
+_SUPERSCRIPT_CHARS = str.maketrans(
+    "0123456789+-=()abcdefghijklmnoprstuvwxyz",
+    "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻ",
+)
+_SUBSCRIPT_CHARS = str.maketrans(
+    "0123456789+-=()aehijklmnopstuvx",
+    "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚₛₜᵤᵥₓ",
+)
+_SUPERSCRIPT_ALPHABET = frozenset(
+    "0123456789+-=()abcdefghijklmnoprstuvwxyz")
+_SUBSCRIPT_ALPHABET = frozenset("0123456789+-=()aehijklmnopstuvx")
 _LATEX_SCRIPT_DIGITS = str.maketrans(
     "0123456789+-=()",
     "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾",
@@ -280,17 +325,113 @@ def _replace_latex_command(
     return text
 
 
+_LATEX_ACCENTS = {
+    "hat": "̂", "widehat": "̂", "bar": "̄", "vec": "⃗",
+    "dot": "̇", "ddot": "̈", "tilde": "̃", "widetilde": "̃",
+    "acute": "́", "grave": "̀", "breve": "̆", "check": "̌",
+}
+
+
+def _apply_combining_accent(content: str, combining: str) -> str:
+    normalized = _normalize_latex_inline(content)
+    if not normalized:
+        return normalized
+    return normalized[0] + combining + normalized[1:]
+
+
+def _script_text(content: str, table, alphabet, marker: str) -> str:
+    """Map a script's characters when every one has a Unicode form.
+
+    Letters without a true subscript/superscript form (``r`` below the
+    baseline, ``q`` above it) keep a readable ``_q``/``^q`` marker instead
+    of being glued onto the preceding letter, which read as gibberish.
+    """
+    if content and all(character in alphabet for character in content):
+        return content.translate(table)
+    return f"{marker}{content}"
+
+
+def _flatten_single_scripts(text: str, marker: str, table, alphabet) -> str:
+    """Flatten ``x_1``/``A_n`` scripts without eating snake_case words.
+
+    A letter script is only flattened when its base is a lone symbol (the
+    start of a token, a closing bracket, or a Greek/symbol character), never
+    in the middle of an identifier such as ``test_app`` or ``hello_world``.
+    """
+    output: list[str] = []
+    index = 0
+    while index < len(text):
+        character = text[index]
+        if (
+            character == marker
+            and index > 0
+            and index + 1 < len(text)
+            and text[index + 1].isascii()
+            and (text[index + 1].isalnum())
+        ):
+            previous = text[index - 1]
+            before_previous = text[index - 2] if index >= 2 else ""
+            digit_script = text[index + 1].isdigit()
+            lone_base = previous.isalnum() and not (
+                before_previous.isalnum() or before_previous == "_")
+            symbol_base = previous in ")]" or ord(previous) > 127
+            if digit_script and (previous.isalnum() or previous in ")]"):
+                output.append(_script_text(
+                    text[index + 1], table, alphabet, marker))
+                index += 2
+                continue
+            if lone_base or symbol_base:
+                output.append(_script_text(
+                    text[index + 1], table, alphabet, marker))
+                index += 2
+                continue
+        output.append(character)
+        index += 1
+    return "".join(output)
+
+
 def _normalize_latex_inline(text: str) -> str:
-    """Convert common prose/math TeX into readable Unicode or plain text."""
+    """Convert common prose/math TeX into readable Unicode or plain text.
+
+    Order matters: accents and symbols are expanded *before* scripts are
+    flattened. Flattening ``\\sum_{n=0}`` first glued ``n`` onto the command
+    name (``sumn…``); expanding ``\\sum`` to ``∑`` first cannot be undone by
+    the script pass. This text is what read-aloud speaks and what Copy puts
+    on the clipboard for formulas rendered as typeset images.
+    """
     text = re.sub(r"\^\s*\\circ\b", "°", text)
     for command in (
         "text", "textrm", "textit", "textbf", "mathrm", "mathbf",
-        "mathit", "operatorname", "emph",
+        "mathit", "operatorname", "emph", "mathbb", "mathcal",
+        "mathfrak", "mathsf", "mathtt", "boldsymbol", "bm",
     ):
         text = _replace_latex_command(
             text, command, _normalize_latex_inline)
+    for command, combining in _LATEX_ACCENTS.items():
+        text = _replace_latex_command(
+            text, command,
+            lambda content, mark=combining: _apply_combining_accent(
+                content, mark))
+    text = _replace_latex_command(
+        text, "overline",
+        lambda content: "".join(
+            character + "̅"
+            for character in _normalize_latex_inline(content)))
+    text = _replace_latex_command(
+        text, "underline",
+        lambda content: "".join(
+            character + "̲"
+            for character in _normalize_latex_inline(content)))
+    text = _replace_latex_command(
+        text, "tag",
+        lambda content: f"({_normalize_latex_inline(content)})")
     text = _replace_latex_command(
         text, "frac", lambda numerator, denominator: (
+            f"({_normalize_latex_inline(numerator)})/"
+            f"({_normalize_latex_inline(denominator)})"
+        ), arity=2)
+    text = _replace_latex_command(
+        text, "dfrac", lambda numerator, denominator: (
             f"({_normalize_latex_inline(numerator)})/"
             f"({_normalize_latex_inline(denominator)})"
         ), arity=2)
@@ -298,25 +439,30 @@ def _normalize_latex_inline(text: str) -> str:
         text, "sqrt", lambda content:
         f"√({_normalize_latex_inline(content)})")
     text = re.sub(
+        r"\\([A-Za-z]+)",
+        lambda match: _LATEX_SYMBOLS.get(
+            match.group(1),
+            _LATEX_SYMBOLS.get(match.group(1).lower(), match.group(1))),
+        text,
+    )
+    text = re.sub(
         r"\^\{([^{}]+)\}",
-        lambda match: match.group(1).translate(_LATEX_SCRIPT_DIGITS),
+        lambda match: _script_text(
+            match.group(1), _SUPERSCRIPT_CHARS,
+            _SUPERSCRIPT_ALPHABET, "^"),
         text,
     )
     text = re.sub(
         r"_\{([^{}]+)\}",
-        lambda match: match.group(1).translate(_LATEX_SUBSCRIPT_DIGITS),
+        lambda match: _script_text(
+            match.group(1), _SUBSCRIPT_CHARS,
+            _SUBSCRIPT_ALPHABET, "_"),
         text,
     )
-    text = re.sub(r"\^([0-9+-])", lambda m: m.group(1).translate(
-        _LATEX_SCRIPT_DIGITS), text)
-    text = re.sub(r"_([0-9+-])", lambda m: m.group(1).translate(
-        _LATEX_SUBSCRIPT_DIGITS), text)
-    text = re.sub(
-        r"\\([A-Za-z]+)",
-        lambda match: _LATEX_SYMBOLS.get(match.group(1).lower(),
-                                          match.group(1)),
-        text,
-    )
+    text = _flatten_single_scripts(
+        text, "^", _SUPERSCRIPT_CHARS, _SUPERSCRIPT_ALPHABET)
+    text = _flatten_single_scripts(
+        text, "_", _SUBSCRIPT_CHARS, _SUBSCRIPT_ALPHABET)
     text = re.sub(r"\\[()[\]]", "", text)
     text = re.sub(r"\\([{}%&#_$])", r"\1", text)
     text = re.sub(r"\\\\", " ", text)
@@ -340,6 +486,29 @@ def _normalize_latex_dollars(text: str) -> str:
         ):
             return match.group(0)
         return _normalize_latex_inline(content)
+
+    return pattern.sub(render, text)
+
+
+def _preserve_math_dollars(text: str) -> str:
+    """Keep real math LaTeX verbatim for the typesetting renderer.
+
+    Musical note dollars (``$D_9$``, ``$5f$``) and musical symbols still
+    linearize to speakable text; every other ``$...$``/``$$...$$`` segment
+    reaches the popup untouched so fractions, limits, and accents can be
+    drawn as mathematics instead of flattened pseudo-text.
+    """
+    pattern = re.compile(r"(?<!\\)(\$+)(.+?)(?<!\\)\1", re.DOTALL)
+
+    def render(match: re.Match[str]) -> str:
+        content = match.group(2)
+        if _MUSICAL_DOLLAR.fullmatch(content) and not _LATEX_MUSIC_COMMAND.search(
+            content
+        ):
+            return _normalize_latex_inline(content)
+        if _LATEX_MUSIC_COMMAND.search(content):
+            return _normalize_latex_inline(content)
+        return match.group(0)
 
     return pattern.sub(render, text)
 
@@ -372,12 +541,17 @@ def _has_latex_tablature_rows(body: str) -> bool:
     return len(set(labels)) >= 2
 
 
-def normalize_latex_output(text: str) -> str:
+def normalize_latex_output(text: str, *, preserve_math: bool = False) -> str:
     """Remove raw TeX from model output without silencing explanatory prose.
 
     Musical examples with TeX music markers are converted to readable fenced
     text so the speech reader skips just the example. Inline notation, prose,
     fractions, and equations stay normal text and remain available to TTS.
+
+    With ``preserve_math`` the display text instead keeps genuine math LaTeX
+    (``$...$``/``$$...$$`` and math environments) intact for the typesetting
+    renderer; music handling is unchanged. Speech/Copy linearize on demand
+    through :func:`_normalize_latex_inline`, so nothing speakable is lost.
     """
     protected_fences: list[tuple[str, str]] = []
 
@@ -396,6 +570,8 @@ def normalize_latex_output(text: str) -> str:
             )
             if is_music_notation:
                 return match.group(0)
+            if preserve_math and body.strip():
+                return f"$${body.strip()}$$"
         token = chr(0xE000 + len(protected_fences))
         protected_fences.append((token, match.group(0)))
         return token
@@ -465,7 +641,15 @@ def normalize_latex_output(text: str) -> str:
             if row_text:
                 rendered_rows.append(row_text)
         result = "\n".join(rendered_rows)
-        return f"\n```music\n{result}\n```\n" if musical else result
+        if musical:
+            return f"\n```music\n{result}\n```\n"
+        if preserve_math:
+            before = text[max(0, match.start() - 2):match.start()]
+            after = text[match.end():match.end() + 2]
+            if before.endswith("$$") and after.startswith("$$"):
+                return match.group(0)
+            return f"\n\n$${match.group(0)}$$\n\n"
+        return result
 
     text = environment.sub(render_environment, text)
     text = re.sub(
@@ -480,24 +664,40 @@ def normalize_latex_output(text: str) -> str:
         text,
         flags=re.IGNORECASE,
     )
-    text = _normalize_latex_dollars(text)
-    text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}", "", text)
-    text = re.sub(
-        r"(?<!\\)\b(?:begin|end)\s*\{\s*(?:array|matrix|pmatrix|"
-        r"bmatrix|cases|aligned|align|equation|gather)\s*\}", "", text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(r"\|[clr|]+\|", "", text, flags=re.IGNORECASE)
-    text = re.sub(
-        r"\\(?:left|right|displaystyle|textstyle|quad|qquad|hline|"
-        r"toprule|midrule|bottomrule)\b", "", text)
+    if preserve_math:
+        text = _preserve_math_dollars(text)
+    else:
+        text = _normalize_latex_dollars(text)
+        text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}", "", text)
+        text = re.sub(
+            r"(?<!\\)\b(?:begin|end)\s*\{\s*(?:array|matrix|pmatrix|"
+            r"bmatrix|cases|aligned|align|equation|gather)\s*\}", "", text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"\|[clr|]+\|", "", text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"\\(?:left|right|displaystyle|textstyle|quad|qquad|hline|"
+            r"toprule|midrule|bottomrule)\b", "", text)
     text = _normalize_latex_outside_dollars(text)
     parts = re.split(r"(```music\b.*?```)", text, flags=re.IGNORECASE | re.DOTALL)
     normalized = "".join(
         part if index % 2 else re.sub(r"[ \t]{2,}", " ", part)
         for index, part in enumerate(parts)
     )
-    normalized = _normalize_flat_note_sequences(normalized)
+    if preserve_math:
+        # Flat-note cleanup must not rewrite note-like sequences inside math.
+        dollar = re.compile(r"(?<!\\)(\$+)(.+?)(?<!\\)\1", re.DOTALL)
+        pieces = []
+        position = 0
+        for match in dollar.finditer(normalized):
+            pieces.append(_normalize_flat_note_sequences(
+                normalized[position:match.start()]))
+            pieces.append(match.group(0))
+            position = match.end()
+        pieces.append(_normalize_flat_note_sequences(normalized[position:]))
+        normalized = "".join(pieces)
+    else:
+        normalized = _normalize_flat_note_sequences(normalized)
     for token, fence in protected_fences:
         normalized = normalized.replace(token, fence)
     return normalized
@@ -525,8 +725,13 @@ def dehyphenate(text: str) -> str:
 
 
 def _prepare_translation(text: str) -> str:
-    """Normalize notation and digit shapes for rendering."""
-    text = normalize_latex_output(text).translate(_WESTERN_DIGITS)
+    """Normalize notation and digit shapes for rendering.
+
+    Final display text preserves math LaTeX for typesetting (the popup
+    renders it; streaming previews still use the linearized partial form).
+    """
+    text = normalize_latex_output(
+        text, preserve_math=True).translate(_WESTERN_DIGITS)
     parts = re.split(
         r"(```.*?```)",
         text,
@@ -1927,8 +2132,15 @@ def _one_line(error: Exception) -> str:
 
 
 def _prose_for_language_detection(text: str) -> str:
-    """Strip code and URLs before asking langdetect about the prose."""
+    """Strip code, URLs, and math before asking langdetect about the prose.
+
+    Preserved ``$...$`` LaTeX is full of Latin command names; counting it as
+    prose would make a math-dense Arabic page look English and trigger a
+    pointless corrective re-request.
+    """
     prose = re.sub(r"```.*?```|`[^`]*`", " ", text, flags=re.DOTALL)
+    prose = re.sub(r"\$\$.*?\$\$", " ", prose, flags=re.DOTALL)
+    prose = re.sub(r"(?<!\\)\$[^$\n]*\$", " ", prose)
     return re.sub(r"https?://\S+", " ", prose)
 
 

@@ -347,6 +347,117 @@ class TestEdgeTtsRateLimitRetry(unittest.TestCase):
         self.assertIn("Ocp-Apim-Subscription-Key=[redacted]", safe_message)
         self.assertNotIn("private-token", safe_message)
 
+    def test_empty_edge_response_is_retried_before_reporting_a_failure(self):
+        """A momentary empty response must not reach the reader as an error."""
+        import asyncio
+        from popup import speech_worker
+
+        instances = []
+
+        class NoAudioReceived(Exception):
+            pass
+
+        class EmptyOnceCommunicate:
+            def __init__(self, *_args, **_kwargs):
+                instances.append(self)
+
+            async def stream(self):
+                if len(instances) == 1:
+                    raise NoAudioReceived(
+                        "No audio was received. Please verify that your "
+                        "parameters are correct.")
+                yield {"type": "audio", "data": b"audio"}
+
+        async def no_wait(_delay):
+            return None
+
+        with (
+            mock.patch.object(
+                speech_worker, "edge_tts",
+                type("FakeEdgeTTS", (), {"Communicate": EmptyOnceCommunicate}),
+            ),
+            mock.patch.object(speech_worker.asyncio, "sleep", no_wait),
+        ):
+            chunks = asyncio.run(collect_edge_chunks(
+                speech_worker._edge_tts_stream_with_retry(
+                    "text", "voice", "+0%")))
+
+        self.assertEqual(len(instances), 2)
+        self.assertEqual(chunks, [{"type": "audio", "data": b"audio"}])
+
+    def test_no_audio_error_is_recognized_for_silent_handling(self):
+        from popup.speech_worker import is_no_audio_error
+
+        self.assertTrue(is_no_audio_error(
+            "No audio was received. Please verify that your parameters are "
+            "correct."))
+        self.assertTrue(is_no_audio_error(
+            "Edge TTS returned no audio for a speech segment."))
+        self.assertTrue(is_no_audio_error(
+            "Gemini TTS response did not contain audio data."))
+        self.assertFalse(is_no_audio_error(
+            "Microsoft Edge Read Aloud is temporarily rate-limiting requests"))
+        self.assertFalse(is_no_audio_error(None))
+
+    def test_mismatched_voice_uses_the_target_language_voice(self):
+        """A French voice reading Arabic produces no audio; pick Arabic."""
+        from popup import speech_worker
+
+        self.assertEqual(
+            speech_worker._voice_for_target_language(
+                "fr-BE-CharlineNeural", "ar"),
+            "ar-SA-ZariyahNeural",
+        )
+        self.assertEqual(
+            speech_worker._voice_for_target_language(
+                "ar-SA-ZariyahNeural", "fr"),
+            "fr-FR-DeniseNeural",
+        )
+        # A custom ID without a locale prefix is the user's choice.
+        self.assertEqual(
+            speech_worker._voice_for_target_language("voice", "ar"),
+            "voice",
+        )
+
+    def test_voice_that_cannot_speak_falls_back_to_another_voice(self):
+        import asyncio
+        from popup import speech_worker
+
+        instances = []
+
+        class NoAudioReceived(Exception):
+            pass
+
+        class FakeCommunicate:
+            def __init__(self, _text, voice, **_kwargs):
+                self.voice = voice
+                instances.append(self)
+
+            async def stream(self):
+                if self.voice == "fr-BE-CharlineNeural":
+                    raise NoAudioReceived(
+                        "No audio was received. Please verify that your "
+                        "parameters are correct.")
+                yield {"type": "audio", "data": b"audio"}
+
+        async def no_wait(_delay):
+            return None
+
+        with (
+            mock.patch.object(
+                speech_worker, "edge_tts",
+                type("FakeEdgeTTS", (), {"Communicate": FakeCommunicate}),
+            ),
+            mock.patch.object(speech_worker.asyncio, "sleep", no_wait),
+        ):
+            chunks = asyncio.run(collect_edge_chunks(
+                speech_worker._edge_tts_stream_with_retry(
+                    "text", "fr-BE-CharlineNeural", "+0%",
+                    fallback_voices=("ar-SA-ZariyahNeural",))))
+
+        self.assertEqual(instances[-1].voice, "ar-SA-ZariyahNeural")
+        self.assertEqual(chunks, [{"type": "audio", "data": b"audio"}])
+
 
 async def collect_edge_chunks(stream):
     return [chunk async for chunk in stream]

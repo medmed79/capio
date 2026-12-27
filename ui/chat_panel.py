@@ -5,7 +5,6 @@ import logging
 from bisect import bisect_right
 import re
 from collections.abc import Callable
-from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import (
@@ -38,11 +37,14 @@ from ui.context_menu import style_context_menu
 
 from config.settings import configure_playback_volume
 from popup.chat_worker import ChatWorker
+from popup.audio_stream import AudioStreamServer
+from popup.speech_temp import release_speech_file
 from popup.speech_worker import (
     ARABIC_VOICE,
     configured_speech_rate, speech_rate_setting_key,
     DEFAULT_SPEECH_RATE,
     SpeechWorker,
+    is_no_audio_error,
     learn_latin_pairs,
     normalize_speed,
     python_to_qt_position,
@@ -177,6 +179,12 @@ class ChatPanel(QWidget):
         self._shutting_down = False
         self._translation_context = ""
         self._explanation_selection = ""
+        self._translation_entry_index: int | None = None
+        # Indexes (into _entries/_messages, append-only lists) holding the
+        # currently displayed routed translation, so the next one replaces
+        # it instead of piling up. Real Q&A entries are never tracked here.
+        self._routed_entry_indexes: set[int] = set()
+        self._routed_message_indexes: set[int] = set()
         try:
             self._chat_font_size = float(
                 self._settings_provider().get("chat_font_size", 12.0))
@@ -184,6 +192,15 @@ class ChatPanel(QWidget):
             self._chat_font_size = 12.0
         self._chat_font_size = min(30.0, max(8.0, self._chat_font_size))
         self._speech_worker: SpeechWorker | None = None
+        self._speech_stream_server: AudioStreamServer | None = None
+        self._speech_playing_stream = False
+        self._speech_stream_end_pending = False
+        self._speech_last_position_ms = 0
+        self._speech_pending_position_ms: int | None = None
+        self._speech_pending_source: QUrl | None = None
+        self._speech_error: str | None = None
+        self._speech_stream_recovered = False
+        self._speech_stream_failed = False
         self._speech_paths: dict[int, str] = {}
         self._speech_boundaries: dict[int, list[tuple[int, int, int, int]]] = {}
         self._speech_index = 0
@@ -400,6 +417,85 @@ class ChatPanel(QWidget):
 
     def set_explanation_selection(self, selected_text: str) -> None:
         self._explanation_selection = selected_text.strip()
+        self._update_explain_button_state()
+
+    # -- translations routed here instead of the popup window ----------------
+    # The reader's "Chat Tr." toggle keeps the popup hidden and mirrors each
+    # finished translation into the transcript as its own entry, so follow-up
+    # questions already have the source/translation pair in their history.
+    # Only the latest routed translation is kept: a new one first forgets the
+    # previous routed entries/messages, leaving real Q&A untouched.
+
+    def _forget_routed_translations(self) -> None:
+        if self._routed_entry_indexes:
+            self._entries = [
+                entry for position, entry in enumerate(self._entries)
+                if position not in self._routed_entry_indexes
+            ]
+        if self._routed_message_indexes:
+            self._messages = [
+                message for position, message in enumerate(self._messages)
+                if position not in self._routed_message_indexes
+            ]
+        self._routed_entry_indexes.clear()
+        self._routed_message_indexes.clear()
+        self._translation_entry_index = None
+
+    def _append_routed(
+        self, entry: tuple[str, str], message: dict[str, str] | None = None,
+    ) -> None:
+        self._entries.append(entry)
+        self._routed_entry_indexes.add(len(self._entries) - 1)
+        if message is not None:
+            self._messages.append(message)
+            self._routed_message_indexes.add(len(self._messages) - 1)
+
+    def show_translation_pending(self, source_text: str = "") -> None:
+        self._forget_routed_translations()
+        self._stop_speech()
+        source = source_text.strip()
+        if source:
+            self._append_routed(
+                ("user", source), {"role": "user", "content": source})
+        self._append_routed(("translation-pending", "Translating…"))
+        self._translation_entry_index = len(self._entries) - 1
+        self._render()
+
+    def show_translation(
+        self, source_text: str, translated_text: str, badge: str = "",
+    ) -> None:
+        translated = translated_text.strip()
+        if not translated:
+            return
+        self.set_translation_context(translated)
+        content = f"*{badge.strip()}*\n\n{translated}" if badge.strip() else translated
+        index = self._translation_entry_index
+        if index is not None and 0 <= index < len(self._entries):
+            self._entries[index] = ("translation", content)
+        else:
+            # No placeholder (e.g. automatic next page reusing the popup):
+            # drop the previous routed translation before appending this one.
+            self._forget_routed_translations()
+            source = source_text.strip()
+            if source:
+                self._append_routed(
+                    ("user", source), {"role": "user", "content": source})
+            self._append_routed(("translation", content))
+        self._translation_entry_index = None
+        self._messages.append({"role": "assistant", "content": translated})
+        self._routed_message_indexes.add(len(self._messages) - 1)
+        self._render()
+        self._update_explain_button_state()
+
+    def show_translation_failed(self, error: str) -> None:
+        index = self._translation_entry_index
+        self._translation_entry_index = None
+        if index is not None and 0 <= index < len(self._entries):
+            self._entries[index] = ("error", error)
+        else:
+            self._forget_routed_translations()
+            self._append_routed(("error", error))
+        self._render()
         self._update_explain_button_state()
 
     def _update_explain_button_state(self) -> None:
@@ -903,6 +999,9 @@ class ChatPanel(QWidget):
         self._streaming_response = ""
         self._rendered_streaming_response = ""
         self._streaming_final_answer = None
+        self._translation_entry_index = None
+        self._routed_entry_indexes.clear()
+        self._routed_message_indexes.clear()
 
     def _render(self) -> None:
         settings = self._settings_provider()
@@ -946,6 +1045,10 @@ class ChatPanel(QWidget):
                 blocks.append(f"**You**\n\n{content}")
             elif role == "assistant":
                 blocks.append(f"**Chat**\n\n{text}")
+            elif role == "translation":
+                blocks.append(f"**Translation**\n\n{text}")
+            elif role == "translation-pending":
+                blocks.append(f"**Translation**\n\n_{text}_")
             elif role == "incomplete":
                 blocks.append(f"**Chat (incomplete)**\n\n{text}")
             else:
@@ -1065,6 +1168,7 @@ class ChatPanel(QWidget):
         markers = {
             "You": "user",
             "Chat": "assistant",
+            "Translation": "assistant",
             "Chat (incomplete)": "incomplete",
             "Error": "error",
         }
@@ -1083,6 +1187,19 @@ class ChatPanel(QWidget):
             if block.text().strip() in markers:
                 break
             content_blocks.append(block)
+        if marker.text().strip() == "Translation":
+            # A routed translation starts with the popup's badge line
+            # ("✦ gemini-3.5-flash-lite · 2.6s"). It is decoration for the
+            # eye, not text to read aloud: drop it from the speech blocks
+            # so clicks and Read-aloud start at the translation itself.
+            for position, block in enumerate(content_blocks):
+                badge = block.text().strip()
+                if not badge:
+                    continue
+                if ("\n" not in badge and len(badge) <= 90
+                        and re.search(r"·\s*\d+(?:\.\d+)?s$", badge)):
+                    del content_blocks[position]
+                break
         return role, marker.position(), cursor, content_blocks
 
     def _on_transcript_background_clicked(self, position: int) -> None:
@@ -1175,8 +1292,11 @@ class ChatPanel(QWidget):
                         self._speech_paused = False
                         self._sync_speech_controls()
                         self._highlight_speech_range(source_start, source_end)
-                        self._player.setPosition(start_tick // 10_000)
-                        self._player.play()
+                        if self._speech_playing_stream:
+                            self._play_speech_segment(path, start_tick // 10_000)
+                        else:
+                            self._player.setPosition(start_tick // 10_000)
+                            self._player.play()
                         return
         self._stop_speech()
         self._speech_text = speech_text
@@ -1187,6 +1307,10 @@ class ChatPanel(QWidget):
         self._speech_boundaries.clear()
         self._speech_active = True
         self._speech_paused = False
+        self._speech_error = None
+        self._speech_stream_recovered = False
+        self._speech_stream_failed = False
+        self._speech_last_position_ms = 0
         self._highlight_speech_range(word_start, word_end)
         self._sync_speech_controls()
         self._player.setPlaybackRate(self._speech_rate)
@@ -1215,6 +1339,15 @@ class ChatPanel(QWidget):
             bool(settings.get("speech_latin_only", False))
             and response_language.casefold().split("-", 1)[0] == "ar"
         )
+        stream_audio = engine == "edge"
+        if stream_audio and self._speech_stream_server is None:
+            try:
+                self._speech_stream_server = AudioStreamServer()
+            except (OSError, RuntimeError) as error:
+                self.context_notice.setText(f"Read aloud playback failed: {error}")
+                self.context_notice.show()
+                self._finish_speech()
+                return
         worker = SpeechWorker(
             self._speech_text,
             self,
@@ -1224,7 +1357,9 @@ class ChatPanel(QWidget):
                 settings.get("automatic_speech_voice", False)),
             target_language=response_language,
             fast=bool(settings.get("fast_mode", True)),
-            stream_audio=False,
+            continuous_stream=True,
+            stream_audio=stream_audio,
+            stream_server=self._speech_stream_server if stream_audio else None,
             read_latin_words=read_latin_words,
             latin_only=latin_only,
             glossary=(
@@ -1234,6 +1369,8 @@ class ChatPanel(QWidget):
             gemini_voice=str(settings.get("gemini_tts_voice") or "Kore"),
         )
         self._speech_worker = worker
+        worker.segment_stream_ready.connect(self._on_speech_stream_ready)
+        worker.word_boundary_ready.connect(self._on_speech_word_boundary_ready)
         worker.segment_ready.connect(self._on_speech_segment_ready)
         worker.word_boundaries.connect(self._on_speech_word_boundaries)
         worker.failed.connect(self._on_speech_failed)
@@ -1247,9 +1384,10 @@ class ChatPanel(QWidget):
             blocks.append(block)
             block = block.next()
         for index in range(len(blocks) - 1, -1, -1):
-            if blocks[index].text().strip() == "Chat":
+            if blocks[index].text().strip() in {"Chat", "Translation"}:
                 for content_block in blocks[index + 1:]:
-                    if content_block.text().strip() in {"You", "Chat", "Error"}:
+                    if content_block.text().strip() in {
+                            "You", "Chat", "Translation", "Error"}:
                         break
                     if content_block.text().strip():
                         self._start_speech_from_position(
@@ -1259,11 +1397,35 @@ class ChatPanel(QWidget):
     def _on_speech_segment_ready(self, index: int, path: str) -> None:
         worker = self.sender()
         if worker is not self._speech_worker or not self._speech_active:
-            Path(path).unlink(missing_ok=True)
+            release_speech_file(path)
             return
         self._speech_paths[index] = path
+        if self._speech_playing_stream:
+            # Keep the live response playing. This completed file is for
+            # word seeking/recovery; switching to it here creates a pause.
+            if ((getattr(worker, "disconnected_segments", set())
+                 or self._speech_stream_failed)
+                    and not self._speech_paused):
+                self._recover_speech_stream()
+            return
         if index == self._speech_index and not self._speech_paused:
             self._play_speech_segment(path)
+
+    def _on_speech_stream_ready(self, index: int, url: str) -> None:
+        if self.sender() is not self._speech_worker or not self._speech_active:
+            return
+        self._speech_playing_stream = True
+        self._speech_index = index
+        self._speech_last_position_ms = 0
+        self._player.setSource(QUrl(url))
+        if not self._speech_paused:
+            self._player.play()
+
+    def _on_speech_word_boundary_ready(self, index: int, boundary: tuple) -> None:
+        if self.sender() is not self._speech_worker or not self._speech_active:
+            return
+        self._speech_boundaries.setdefault(index, []).append(boundary)
+        self._update_speech_highlight(self._player.position())
 
     def _on_speech_word_boundaries(
         self, index: int, boundaries: list[tuple[int, int, int, int]]
@@ -1272,18 +1434,51 @@ class ChatPanel(QWidget):
             self._speech_boundaries[index] = boundaries
             self._update_speech_highlight(self._player.position())
 
-    def _play_speech_segment(self, path: str) -> None:
-        self._player.setSource(QUrl.fromLocalFile(path))
+    def _play_speech_segment(self, path: str, position_ms: int = 0) -> None:
+        self._speech_playing_stream = False
+        self._speech_stream_end_pending = False
+        self._speech_last_position_ms = position_ms
+        source = QUrl.fromLocalFile(path)
+        self._speech_pending_position_ms = position_ms or None
+        self._speech_pending_source = source if position_ms else None
+        if self._speech_stream_server is not None:
+            self._speech_stream_server.abort_all()
+        self._player.setSource(source)
+        if position_ms and self._player.mediaStatus() in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        ):
+            self._player.setPosition(position_ms)
+            self._speech_pending_position_ms = None
+            self._speech_pending_source = None
         self._player.play()
 
     def _on_speech_media_status_changed(self, status) -> None:
+        if (self._speech_pending_position_ms is not None
+                and self._player.source() == self._speech_pending_source
+                and status in (QMediaPlayer.MediaStatus.LoadedMedia,
+                               QMediaPlayer.MediaStatus.BufferedMedia)):
+            self._player.setPosition(self._speech_pending_position_ms)
+            self._speech_pending_position_ms = None
+            self._speech_pending_source = None
         if (
             not self._speech_active
-            or self._speech_paused
             or status != QMediaPlayer.MediaStatus.EndOfMedia
         ):
             return
+        if self._speech_playing_stream:
+            self._speech_stream_end_pending = True
+            if not self._speech_paused:
+                self._resolve_speech_stream_end()
+            return
+        if self._speech_paused:
+            return
+        completed_path = self._speech_paths.pop(self._speech_index, None)
+        self._speech_boundaries.pop(self._speech_index, None)
         self._speech_index += 1
+        if completed_path is not None:
+            self._player.setSource(QUrl())
+            release_speech_file(completed_path)
         next_path = self._speech_paths.get(self._speech_index)
         if next_path is not None:
             self._play_speech_segment(next_path)
@@ -1293,6 +1488,12 @@ class ChatPanel(QWidget):
     def _on_speech_failed(self, error: str) -> None:
         if self.sender() is not self._speech_worker:
             return
+        if is_no_audio_error(error):
+            # Retries already happened; never show this transient message.
+            self._speech_error = None
+            self._finish_speech()
+            return
+        self._speech_error = error
         self.context_notice.setText(f"Read aloud failed: {error}")
         self.context_notice.show()
         if self._player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
@@ -1300,6 +1501,12 @@ class ChatPanel(QWidget):
 
     def _on_speech_player_error(self, error, message: str) -> None:
         if error == QMediaPlayer.Error.NoError:
+            return
+        if self._speech_active and self._speech_playing_stream:
+            self._speech_stream_failed = True
+            self._speech_stream_end_pending = True
+            if not self._speech_paused:
+                self._recover_speech_stream()
             return
         self.context_notice.setText(f"Read aloud playback failed: {message}")
         self.context_notice.show()
@@ -1320,6 +1527,10 @@ class ChatPanel(QWidget):
             return
         if self._speech_paused:
             return
+        if self._speech_active and self._speech_playing_stream:
+            if self._speech_stream_end_pending:
+                self._resolve_speech_stream_end()
+            return
         if not self._speech_active:
             self._speech_worker = None
             self._clear_speech_output(worker)
@@ -1333,6 +1544,8 @@ class ChatPanel(QWidget):
     def _update_speech_highlight(self, position_ms: int = 0) -> None:
         if not self._speech_active or self._speech_document_start is None:
             return
+        if position_ms > 0:
+            self._speech_last_position_ms = position_ms
         boundaries = self._speech_boundaries.get(self._speech_index, [])
         index = bisect_right(boundaries, position_ms * 10_000, key=lambda b: b[0]) - 1
         if index >= 0:
@@ -1389,6 +1602,13 @@ class ChatPanel(QWidget):
         if not self._speech_active or not self._speech_paused:
             return
         self._speech_paused = False
+        if self._speech_playing_stream:
+            if self._speech_stream_end_pending:
+                self._resolve_speech_stream_end()
+            else:
+                self._player.play()
+            self._sync_speech_controls()
+            return
         state = self._player.playbackState()
         if state == QMediaPlayer.PlaybackState.PausedState:
             self._player.play()
@@ -1404,11 +1624,13 @@ class ChatPanel(QWidget):
         worker = self._speech_worker
         self._speech_active = False
         self._speech_paused = False
+        self._reset_speech_stream()
         self._speech_document_start = None
         self._speech_message_start = None
         self.transcript.setExtraSelections([])
         self._player.stop()
         self._player.setSource(QUrl())
+        self._clear_speech_files()
         self._sync_speech_controls()
         if worker is not None:
             self._speech_worker = None
@@ -1420,16 +1642,58 @@ class ChatPanel(QWidget):
     def _finish_speech(self) -> None:
         self._speech_active = False
         self._speech_paused = False
+        self._reset_speech_stream()
         self._speech_document_start = None
         self._speech_message_start = None
         self.transcript.setExtraSelections([])
         self._player.stop()
         self._player.setSource(QUrl())
+        self._clear_speech_files()
         self._sync_speech_controls()
         worker = self._speech_worker
         if worker is not None and not worker.isRunning():
             self._speech_worker = None
             self._clear_speech_output(worker)
+
+    def _reset_speech_stream(self) -> None:
+        self._speech_playing_stream = False
+        self._speech_stream_end_pending = False
+        self._speech_pending_position_ms = None
+        self._speech_pending_source = None
+        if self._speech_stream_server is not None:
+            self._speech_stream_server.abort_all()
+
+    def _resolve_speech_stream_end(self) -> None:
+        worker = self._speech_worker
+        if worker is not None and worker.isRunning():
+            return  # Let synthesis finish before deciding whether EOF is final.
+        if self._speech_error:
+            self._finish_speech()
+        elif (worker is not None and worker.synthesis_completed
+              and not worker.disconnected_segments
+              and not self._speech_stream_failed):
+            self._finish_speech()
+        else:
+            self._recover_speech_stream()
+
+    def _recover_speech_stream(self) -> None:
+        path = self._speech_paths.get(self._speech_index)
+        if path is not None and not self._speech_stream_recovered:
+            self._speech_stream_recovered = True
+            self._play_speech_segment(
+                path, max(self._player.position(), self._speech_last_position_ms))
+        elif self._speech_worker is not None and self._speech_worker.isRunning():
+            self._speech_stream_end_pending = True
+        else:
+            self.context_notice.setText("Read aloud playback failed: audio stream interrupted.")
+            self.context_notice.show()
+            self._finish_speech()
+
+    def _clear_speech_files(self) -> None:
+        for path in set(self._speech_paths.values()):
+            release_speech_file(path)
+        self._speech_paths.clear()
+        self._speech_boundaries.clear()
 
     @staticmethod
     def _clear_speech_output(worker: SpeechWorker) -> None:
@@ -1456,6 +1720,9 @@ class ChatPanel(QWidget):
         self._shutting_down = True
         self._streaming_timer.stop()
         self._stop_speech()
+        if self._speech_stream_server is not None:
+            self._speech_stream_server.close()
+            self._speech_stream_server = None
         for worker in self.findChildren(QThread):
             if worker.isRunning():
                 worker.requestInterruption()

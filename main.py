@@ -27,19 +27,43 @@ else:
     if str(APP_DIR) not in sys.path:
         sys.path.insert(0, str(APP_DIR))
 
-from config.console import hide_standalone_console
+from config.console import minimize_standalone_console
 
-hide_standalone_console()
+minimize_standalone_console()
 
 # Double-clicking main.py may use a system Python without the app dependencies.
 VENV_PYTHON = APP_DIR / ".venv" / "Scripts" / "python.exe"
 VENV_PYTHONW = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
 MAX_RECENT_FILES = 15
+
+
+def _venv_python_usable(candidate: Path) -> bool:
+    """True only if `candidate` is a runnable interpreter.
+
+    A `.venv` keeps a small launcher stub in Scripts\\python.exe that forwards
+    to a base interpreter recorded in `.venv\\pyvenv.cfg`. The stub can exist
+    (`is_file()` is true) while that base interpreter is missing or its home
+    was moved, in which case re-exec would hand control to a process that dies
+    immediately with "did not find executable ...". Probe it first so we only
+    re-exec into a virtual environment that can actually start.
+    """
+    try:
+        return subprocess.call(
+            [str(candidate), "-c", "import sys"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        ) == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 if (
     __name__ == "__main__"
     and not getattr(sys, "frozen", False)
     and os.name == "nt"
     and VENV_PYTHON.is_file()
+    and _venv_python_usable(VENV_PYTHON)
     and os.path.normcase(str(Path(sys.executable).resolve()))
     not in {
         os.path.normcase(str(VENV_PYTHON.resolve())),
@@ -75,8 +99,35 @@ from PySide6.QtWidgets import (
 from config.settings import (
     SettingsLoadError, copy_settings, load, resolve_model, save,
 )
-from popup.translate_popup import TranslatePopup, retain_live_popups
+from config.version import APP_VERSION
 from popup.worker import PageTranslationWorker, TranslateWorker
+
+
+# popup.translate_popup pulls in QtMultimedia, edge_tts/aiohttp and requests
+# (~0.5s warm, more from the frozen archive) and is only needed when the user
+# first selects text to translate. Load it lazily so the reader window shows
+# first; module __getattr__ keeps `main.TranslatePopup` working for callers
+# (and tests) that expect the name on this module.
+def _load_translate_popup():
+    from popup.translate_popup import TranslatePopup as _cls
+    globals()["TranslatePopup"] = _cls
+    return _cls
+
+
+def __getattr__(name):
+    if name == "TranslatePopup":
+        return _load_translate_popup()
+    if name == "retain_live_popups":
+        from popup.translate_popup import retain_live_popups as _fn
+        globals()["retain_live_popups"] = _fn
+        return _fn
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _retain_live_popups(popups, include_hidden=False):
+    if not popups:
+        return []  # nothing to filter; don't import the popup module for it
+    return __getattr__("retain_live_popups")(popups, include_hidden=include_hidden)
 from reader import continuous, pdf_utils
 from reader.bookview import BookView
 from reader.document_import import SUPPORTED_EXTENSIONS, SUPPORTED_FILE_FILTER
@@ -84,8 +135,12 @@ from reader.continuous import ContinuousReader  # noqa: F401 (used in tests)
 from translators import ocr
 from translators.prompt import LANGUAGE_CHOICES
 from ui.file_drop import local_document_paths
-from ui.chat_panel import ChatPanel
 from ui.theme import THEMES, theme_colors
+
+# ui.chat_panel is imported lazily in _toggle_chat_window: it drags in
+# QtMultimedia + popup.speech_worker (edge_tts/aiohttp) at module import and
+# the panel only exists once the user opens Chat. Its name stays available
+# here as a deferred annotation only (see `from __future__ import annotations`).
 
 APP_STYLE_TEMPLATE = """
 * {
@@ -138,6 +193,18 @@ QToolBar QToolButton:pressed {
     background-color: @selection@; 
     border-color: @accent_light@; 
     color: @text@;
+}
+/* Chat Tr. is a mode switch, not a momentary button: while it is checked
+   translations go to the Chat panel, so its pressed look must stay visible
+   at a glance (the generic :checked toolbar style is deliberately absent). */
+QToolButton#chatTranslationButton:checked {
+    background-color: @accent@;
+    border: 2px solid @accent_hover@;
+    color: @accent_text@;
+    font-weight: 700;
+}
+QToolButton#chatTranslationButton:checked:hover {
+    background-color: @accent_hover@;
 }
 
 /* PushButtons (Large & Comfortable) */
@@ -460,6 +527,15 @@ def app_stylesheet(
     pdf_canvas = (
         colors["canvas"] if pdf_canvas_theme_background else "#F1F3F5")
     style = style.replace("@pdf_canvas@", pdf_canvas)
+    # Readable text on the accent fill (used by the pressed Chat Tr. toggle):
+    # dark text on light accents (e.g. Nord), white on the rest.
+    accent = colors.get("accent", "#000000").lstrip("#")
+    try:
+        red, green, blue = (int(accent[i:i + 2], 16) / 255 for i in (0, 2, 4))
+        luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    except ValueError:
+        luminance = 0.0
+    style = style.replace("@accent_text@", "#111827" if luminance > 0.55 else "#FFFFFF")
     return style
 
 
@@ -857,6 +933,23 @@ class MainWindow(QMainWindow):
         self.chat_button.setToolTip("Open the standalone chat")
         self.chat_button.toggled.connect(self._toggle_chat_window)
         bar.addWidget(self.chat_button)
+        self.chat_translation_button = QToolButton(self)
+        self.chat_translation_button.setObjectName("chatTranslationButton")
+        self.chat_translation_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.chat_translation_button.setFixedWidth(88)
+        self.chat_translation_button.setText("Chat Tr.")
+        self.chat_translation_button.setCheckable(True)
+        self.chat_translation_button.setChecked(
+            bool(self.settings.get("chat_translation_mode", False)))
+        self.chat_translation_button.setToolTip(
+            "Send translations to the Chat panel instead of the popup "
+            "window, so the popup never covers the page. Click again to "
+            "go back to the popup.")
+        self.chat_translation_button.toggled.connect(
+            self._toggle_chat_translation_mode)
+        bar.addWidget(self.chat_translation_button)
+        self._chat_translation_popup = None
 
         # Right-hand corner: which model answered, and what it has cost in
         # total. It lives here rather than in the translation popup because
@@ -1958,9 +2051,24 @@ class MainWindow(QMainWindow):
             book.fit_to_width()
         self._remember_zoom(book, book.zoom_percent)
         book.reader.center_page_horizontally()
+        self._schedule_center_page(book)
         book.refresh_visible()
         self._sync_book_ui()
         self._save_session_soon()
+
+    def _schedule_center_page(self, book: BookView) -> None:
+        """Center the current page now and again once layout settles.
+
+        Opening a book races the splitter/chat-dock sizing that decides the
+        reader viewport width, so a single centering at t=0 can be computed
+        against a width the window no longer has a moment later.
+        """
+        def recenter(b=book) -> None:
+            if self._book_tab_index(b) >= 0 and b.has_doc():
+                b.reader.center_page_horizontally()
+
+        for delay in (0, 200, 500):
+            QTimer.singleShot(delay, recenter)
 
     def _center_opened_book(self, book: BookView, tries: int = 0) -> None:
         if self._book_tab_index(book) < 0 or not book.has_doc():
@@ -1970,7 +2078,7 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(
                     100, lambda b=book: self._center_opened_book(b, tries + 1))
             return
-        book.reader.center_page_horizontally()
+        self._schedule_center_page(book)
 
     def _remember_zoom(self, book: BookView, zoom_percent: float) -> None:
         if self._book_tab_index(book) < 0:
@@ -1993,17 +2101,21 @@ class MainWindow(QMainWindow):
                 page_top = book.reader._labels[book.pending_page].y()
                 position = page_top + book.pending_scroll_offset
             scrollbar.setValue(max(0, min(position, scrollbar.maximum())))
-            horizontal = book.reader.horizontalScrollBar()
-            horizontal.setValue(max(
-                0, min(book.pending_horizontal_scroll_position or 0, horizontal.maximum())))
+            # Never restore the saved horizontal offset: it was measured
+            # against a previous session's window/dock layout, so applying
+            # it shifts the page sideways (huge dark gap on one side, the
+            # other side cut off). The vertical reading position above is
+            # kept; horizontally every opened page starts centered.
             book.pending_scroll_position = None
             book.pending_scroll_offset = None
             book.pending_horizontal_scroll_position = None
             book.pending_page = None
+            self._schedule_center_page(book)
             self._sync_book_ui()
             self._save_session_soon()
         elif book.pending_page is not None:
             self._jump_to(book, book.pending_page)
+            self._schedule_center_page(book)
         else:
             self._sync_book_ui()
             self._save_session_soon()
@@ -2353,10 +2465,11 @@ class MainWindow(QMainWindow):
         popup: TranslatePopup,
         page_no: int,
     ) -> None:
+        if (popup is not self._automatic_page_reading_popup
+                or book is not self._automatic_page_reading_book):
+            return
         if (
-            popup is not self._automatic_page_reading_popup
-            or book is not self._automatic_page_reading_book
-            or not book.has_doc()
+            not book.has_doc()
             or not 0 <= page_no < book.page_count()
         ):
             self._stop_automatic_page_reading()
@@ -2459,14 +2572,17 @@ class MainWindow(QMainWindow):
             self._automatic_page_reading_elapsed.start()
             self._automatic_page_reading_time_timer.start(
                 min(duration_ms, 2_147_000_000))
-        popup._toggle_speech()
+        # A new page always starts with its first word, independently of any
+        # manual pause/click position or chat answer on the previous page.
+        popup._speech_text_override = None
+        popup._request_speech(0, trigger="successive-reading")
         if self.settings.get("prefetch_next_page_translation", False):
             book = self._automatic_page_reading_book
             page_no = self._automatic_page_reading_page
             if book is not None and page_no is not None:
                 self._automatic_page_prefetch_scheduled = (
                     book, popup, page_no)
-                self._automatic_page_prefetch_timer.start(5000)
+                self._automatic_page_prefetch_timer.start(350)
 
     def _start_scheduled_automatic_page_prefetch(self) -> None:
         scheduled = self._automatic_page_prefetch_scheduled
@@ -2482,11 +2598,8 @@ class MainWindow(QMainWindow):
             self._automatic_page_prefetch_scheduled = None
             return
 
-        speech_worker = popup._speech_worker
-        if speech_worker is not None and speech_worker.isRunning():
-            self._automatic_page_prefetch_timer.start(250)
-            return
-
+        # Translation can run while the current page is still synthesizing.
+        # Waiting for its worker to exit leaves short pages with no head start.
         self._automatic_page_prefetch_scheduled = None
         self._start_automatic_page_prefetch(book, popup, page_no)
 
@@ -2742,14 +2855,20 @@ class MainWindow(QMainWindow):
             and scheduled[1] is popup
             and scheduled[2] == page_no
         ):
-            self._automatic_page_waiting_for_prefetch = next_page
-            popup.spin.setText(
-                "Waiting before translating the next page…")
-            popup.spin.show()
-            return
+            self._automatic_page_prefetch_timer.stop()
+            self._automatic_page_prefetch_scheduled = None
+
+        def advance_if_current():
+            if (book is self._automatic_page_reading_book
+                    and popup is self._automatic_page_reading_popup
+                    and page_no == self._automatic_page_reading_page
+                    and not self._automatic_page_waiting_for_speech
+                    and not self._automatic_page_reading_at_end):
+                self._translate_automatic_page(book, popup, next_page)
+
         QTimer.singleShot(
             0,
-            lambda: self._translate_automatic_page(book, popup, next_page),
+            advance_if_current,
         )
 
     def _on_automatic_page_translation_failed(
@@ -2917,11 +3036,11 @@ class MainWindow(QMainWindow):
                     page_no: int | None = None,
                     full_page_translation: bool = False,
                     start_automatic_reading: bool = False) -> TranslatePopup:
-        self.popups = retain_live_popups(self.popups)
+        self.popups = _retain_live_popups(self.popups)
         for p in self.popups:
             if not getattr(p, "_pinned", False):
                 p.close()
-        popup = TranslatePopup(
+        popup = _load_translate_popup()(
             dict(self.settings), source_text=text, pil_image=pil_image,
             ocr_langs=ocr_langs, parent=self,
             floating_language_controls=True,
@@ -2956,7 +3075,26 @@ class MainWindow(QMainWindow):
                     self._navigate_translation_page(
                         source_book, source_popup, direction))
         popup.usageReported.connect(self._show_model_usage)
-        popup.show()
+        to_chat = self._chat_translation_enabled()
+        popup._chat_routed = to_chat
+        if to_chat:
+            # Same popup, same workers/signals (automatic reading, usage
+            # readout keep working) — only the window itself stays hidden
+            # and each finished translation is mirrored into the Chat panel.
+            self._chat_translation_popup = popup
+            self._toggle_chat_window(True)
+            if self._chat_panel is not None:
+                self._chat_panel.show_translation_pending(text or "")
+            popup.translationReady.connect(
+                lambda source_popup=popup:
+                    self._mirror_translation_to_chat(source_popup))
+            popup.translationFailed.connect(
+                lambda error, source_popup=popup:
+                    self._mirror_translation_failed_to_chat(
+                        source_popup, error))
+        else:
+            self._chat_translation_popup = None
+            popup.show()
         self.popups.append(popup)
         if (
             start_automatic_reading
@@ -3435,6 +3573,46 @@ class MainWindow(QMainWindow):
         mode_name = "Image" if self.settings["selection_mode"] == "image" else "OCR"
         self._flash_info(f"Selection mode: {mode_name}")
 
+    def _chat_translation_enabled(self) -> bool:
+        return bool(self.settings.get("chat_translation_mode", False))
+
+    def _toggle_chat_translation_mode(self, enabled: bool) -> None:
+        self.settings["chat_translation_mode"] = enabled
+        try:
+            save(self.settings)
+        except OSError:
+            logging.exception("Could not save chat translation mode")
+        if enabled:
+            self._toggle_chat_window(True)
+            self._flash_info("Translations will appear in the Chat panel")
+        else:
+            self._flash_info("Translations will appear in the popup window")
+
+    def _mirror_translation_to_chat(self, popup) -> None:
+        if getattr(self, "_chat_translation_popup", None) is not popup:
+            return
+        if self._chat_panel is None:
+            return
+        translated = getattr(popup, "_translation_text", "").strip()
+        if not translated:
+            return
+        badge = ""
+        badge_label = getattr(popup, "badge", None)
+        if badge_label is not None:
+            try:
+                badge = badge_label.text().strip()
+            except RuntimeError:
+                badge = ""
+        self._chat_panel.show_translation(
+            getattr(popup, "_source_text", "") or "", translated, badge)
+
+    def _mirror_translation_failed_to_chat(self, popup, error: str) -> None:
+        if getattr(self, "_chat_translation_popup", None) is not popup:
+            return
+        if self._chat_panel is None:
+            return
+        self._chat_panel.show_translation_failed(error)
+
     def _toggle_chat_window(self, visible: bool) -> None:
         self.settings["chat_dock_open"] = visible
         save(self.settings)
@@ -3467,6 +3645,7 @@ class MainWindow(QMainWindow):
                 lambda: self.chat_button.setChecked(False))
             title_layout.addWidget(self._chat_close_button)
             dock.setTitleBarWidget(self._chat_title_bar)
+            from ui.chat_panel import ChatPanel
             self._chat_panel = ChatPanel(lambda: self.settings, dock)
             self._chat_panel.transcript.refreshRequested.connect(
                 self._refresh_application)
@@ -3532,6 +3711,14 @@ class MainWindow(QMainWindow):
             return
         if self.chat_button.isChecked() != visible:
             self.chat_button.setChecked(visible)
+        # Showing/hiding the dock changes the reader viewport width. Qt
+        # keeps the horizontal scrollbar's absolute value, which was the
+        # centered value for the old width, so the page ends up shifted
+        # (dark gap on one side, cut off on the other). Re-center the
+        # current page for the new width once the layout settles.
+        book = self.current_book()
+        if book is not None and book.has_doc():
+            self._schedule_center_page(book)
 
     def _restore_chat_dock_visibility(self) -> None:
         if self.settings.get("chat_dock_open", False):
@@ -3947,7 +4134,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(100, self.close)
             return
 
-        self.popups = retain_live_popups(self.popups, include_hidden=True)
+        self.popups = _retain_live_popups(self.popups, include_hidden=True)
         if self._shutdown_waiting:
             if any(
                 popup.isVisible() or getattr(popup, "_close_pending", False)
@@ -4053,6 +4240,8 @@ def _speech_code_fingerprint() -> str:
 
 def main():
     log = setup_logging()
+    from config.app_icon import ICON_READER, apply_window_icon
+
     try:
         # A native crash (Qt/FFmpeg) leaves no traceback; faulthandler dumps
         # the Python stack to the log instead of silence.
@@ -4062,12 +4251,23 @@ def main():
         faulthandler.enable(file=_fault_log_file)
     except Exception:
         log.exception("Could not enable faulthandler")
-    from popup.speech_worker import _prune_cache
-    _prune_cache()
+    def _lazy_prune_cache():
+        # Imported here, on the janitor thread, instead of at startup:
+        # importing popup.speech_worker drags in edge_tts/aiohttp/requests
+        # and used to block the first window. start_speech_cleanup's loop
+        # already runs this prune as its first step.
+        from popup.speech_worker import _prune_cache
+        return _prune_cache()
+
     from translators import usage
     usage.start_session()
     app = QApplication(sys.argv)
     app.setApplicationName("Capio")
+    app.setApplicationVersion(APP_VERSION)
+    apply_window_icon(app, ICON_READER)
+    log.info("Capio V%s reader; app directory: %s", APP_VERSION, APP_DIR)
+    from popup.speech_temp import start_speech_cleanup, stop_speech_cleanup
+    app.aboutToQuit.connect(stop_speech_cleanup)
     app.setStyleSheet(APP_STYLE)
     try:
         win = MainWindow()
@@ -4092,6 +4292,8 @@ def main():
     win.show()
     win.raise_()
     win.activateWindow()
+    # Background from here on: the janitor's first step is the cache prune.
+    start_speech_cleanup(_lazy_prune_cache)
     log.info("Capio started (frozen=%s)", getattr(sys, "frozen", False))
     log.info("Speech code fingerprint: %s", _speech_code_fingerprint())
     sys.exit(app.exec())

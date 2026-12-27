@@ -43,6 +43,7 @@ else:
 from PySide6.QtCore import QThread, Signal
 
 from .audio_stream import AudioStreamServer
+from .speech_temp import create_speech_file, release_speech_file
 from .speech_voices import GEMINI_TTS_VOICES
 
 
@@ -93,33 +94,92 @@ def _safe_speech_error(error: Exception) -> str:
         r"\1[redacted]", str(error))
 
 
+_NO_AUDIO_ERROR_MARKERS = (
+    "no audio was received",
+    "returned no audio",
+    "did not contain audio data",
+)
+
+
+def _is_no_audio_error(error: object) -> bool:
+    """True when a speech request produced no audio.
+
+    Edge occasionally answers a valid request without any audio (usually a
+    transient service hiccup). The library's message is not actionable for the
+    reader, so callers retry it and the UI never shows it.
+    """
+    if error is None:
+        return False
+    if type(error).__name__ == "NoAudioReceived":
+        return True
+    text = error if isinstance(error, str) else str(error)
+    lowered = text.casefold()
+    return any(marker in lowered for marker in _NO_AUDIO_ERROR_MARKERS)
+
+
+def is_no_audio_error(error: str | None) -> bool:
+    """Public check used by the playback panels to keep this error silent."""
+    return _is_no_audio_error(error)
+
+
 async def _edge_tts_stream_with_retry(
     text: str,
     voice: str,
     rate: str,
+    fallback_voices: tuple[str, ...] = (),
 ):
-    """Retry a rate-limited Edge handshake before any stream data is received."""
-    for attempt in range(len(EDGE_TTS_429_RETRY_DELAYS) + 1):
-        communicate = edge_tts.Communicate(
-            text, voice, rate=rate, boundary="WordBoundary")
-        yielded_data = False
-        try:
-            async for chunk in communicate.stream():
-                yielded_data = True
-                yield chunk
-            return
-        except Exception as error:
-            if getattr(error, "status", None) != 429 or yielded_data:
+    """Retry a rate-limited or empty Edge response before any audio arrives.
+
+    If the chosen voice never produces audio (for example a French voice reading
+    Arabic text), try the matching-language voice and then a multilingual voice
+    so playback still happens instead of failing silently.
+    """
+    candidates: list[str] = [voice]
+    for candidate in fallback_voices:
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+
+    max_attempts = (
+        max(len(EDGE_TTS_429_RETRY_DELAYS), len(EDGE_TTS_NO_AUDIO_RETRY_DELAYS))
+        + 1
+    )
+    last_no_audio_error: Exception | None = None
+    for candidate_voice in candidates:
+        for attempt in range(max_attempts):
+            communicate = edge_tts.Communicate(
+                text, candidate_voice, rate=rate, boundary="WordBoundary")
+            yielded_data = False
+            try:
+                async for chunk in communicate.stream():
+                    yielded_data = True
+                    yield chunk
+                return
+            except Exception as error:
+                if yielded_data:
+                    raise
+                if getattr(error, "status", None) == 429:
+                    if attempt >= len(EDGE_TTS_429_RETRY_DELAYS):
+                        raise RuntimeError(
+                            "Microsoft Edge Read Aloud is temporarily "
+                            "rate-limiting requests (HTTP 429). Wait a little "
+                            "and try again."
+                        ) from error
+                    await asyncio.sleep(EDGE_TTS_429_RETRY_DELAYS[attempt])
+                    continue
+                if _is_no_audio_error(error):
+                    last_no_audio_error = error
+                    if attempt < len(EDGE_TTS_NO_AUDIO_RETRY_DELAYS):
+                        await asyncio.sleep(
+                            EDGE_TTS_NO_AUDIO_RETRY_DELAYS[attempt])
+                        continue
+                    break  # This voice cannot speak the text; try the next.
                 raise
-            if attempt == len(EDGE_TTS_429_RETRY_DELAYS):
-                raise RuntimeError(
-                    "Microsoft Edge Read Aloud is temporarily rate-limiting "
-                    "requests (HTTP 429). Wait a little and try again."
-                ) from error
-            await asyncio.sleep(EDGE_TTS_429_RETRY_DELAYS[attempt])
+    if last_no_audio_error is not None:
+        raise last_no_audio_error
+    raise RuntimeError("Edge TTS returned no audio for a speech segment.")
 
 
-ARABIC_VOICE = "fr-FR-VivienneMultilingualNeural"
+ARABIC_VOICE = "ar-SA-ZariyahNeural"
 AUTOMATIC_SPEECH_VOICES = {
     "ar": "ar-SA-ZariyahNeural",
     "fr": "fr-FR-DeniseNeural",
@@ -137,6 +197,43 @@ AUTOMATIC_SPEECH_VOICES = {
 EDGE_TTS_PREFERRED_LANGUAGE_CODES = frozenset(
     {"ar", "de", "en", "es", "fr", "hi", "it", "ja", "ko", "pt", "ru", "zh"}
 )
+# A multilingual voice that reliably speaks every supported language. It is
+# used only when the selected voice cannot pronounce the text, so switching
+# the translation language never leaves the reader with silent playback.
+EDGE_TTS_UNIVERSAL_FALLBACK_VOICE = "en-US-AvaMultilingualNeural"
+
+
+def _voice_language(voice: str) -> str:
+    return str(voice or "").split("-", 1)[0].casefold()
+
+
+def _voice_can_speak_language(voice: str, language: str) -> bool:
+    """Whether an Edge voice is a plausible match for a target language."""
+    language = str(language or "").split("-", 1)[0].casefold()
+    if not language or language in {"auto", "unknown"}:
+        return True
+    name = str(voice or "")
+    if "multilingual" in name.casefold():
+        return True
+    voice_language = _voice_language(name)
+    if not re.fullmatch(r"[a-z]{2,3}", voice_language):
+        # A custom voice ID without a locale prefix: keep the user's choice.
+        return True
+    return voice_language == language
+
+
+def _voice_for_target_language(voice: str, target_language: str) -> str:
+    """Swap a mismatched voice for one that can read the translation.
+
+    Users often keep a French voice after switching the translation target to
+    Arabic. A non-multilingual French voice produces no audio at all for Arabic
+    text, so choose the target language's normal voice instead of failing.
+    """
+    language = str(target_language or "").split("-", 1)[0].casefold()
+    if _voice_can_speak_language(voice, language):
+        return voice
+    return AUTOMATIC_SPEECH_VOICES.get(
+        language, EDGE_TTS_UNIVERSAL_FALLBACK_VOICE)
 SPEECH_RATE = "+15%"
 # Classic segmented playback keeps only the first request short for a quick
 # start. Continuous playback uses one Communicate stream per read, avoiding
@@ -150,6 +247,9 @@ MAX_CHUNK_LENGTH = 1200
 MAX_PARALLEL_SEGMENTS = 3
 CONTINUOUS_PREFETCH_SEGMENTS = 2
 EDGE_TTS_429_RETRY_DELAYS = (1.0, 3.0)
+# Empty Edge responses are normally a momentary service hiccup; a short retry
+# usually succeeds and keeps the reader from ever seeing a "no audio" error.
+EDGE_TTS_NO_AUDIO_RETRY_DELAYS = (0.5, 1.5)
 _MP3_BITRATE_BPS = 48_000
 _TICKS_PER_SECOND = 10_000_000
 _EDGE_TTS_SUBSCRIPTION_KEY = re.compile(
@@ -167,7 +267,10 @@ SPEED_SNAP_TOLERANCE = 0.025
 # with HARMONY_TTS_CACHE. Boundaries ride along in a .json sidecar so the
 # word highlight keeps working on cache hits.
 TTS_CACHE_MAX_FILES = 200
-TTS_CACHE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+TTS_CACHE_MAX_AGE_SECONDS = 24 * 60 * 60
+TTS_CACHE_MAX_BYTES = 64 * 1024 * 1024
+TTS_CACHE_CLEANUP_START_BYTES = 60 * 1024 * 1024
+TTS_CACHE_CLEANUP_TARGET_BYTES = 48 * 1024 * 1024
 _WESTERN_TO_ARABIC_DIGITS = str.maketrans(
     "0123456789",
     "٠١٢٣٤٥٦٧٨٩",
@@ -253,8 +356,8 @@ def _cache_key(
 
 
 @_cache_synchronized
-def _prune_cache() -> None:
-    """Drop cache entries older than a week and enforce the entry-count cap."""
+def _prune_cache(*, incoming_bytes: int = 0) -> bool:
+    """At 60 MiB, evict oldest entries down to 48 MiB; reserve new writes."""
     try:
         cache_dir = _cache_dir()
         files = sorted(
@@ -262,7 +365,7 @@ def _prune_cache() -> None:
             key=lambda p: p.stat().st_mtime,
         )
     except OSError:
-        return
+        return False
 
     now = time.time()
     expired = []
@@ -274,16 +377,55 @@ def _prune_cache() -> None:
         except OSError:
             retained.append(path)
 
-    expired.extend(
-        retained[:max(0, len(retained) - TTS_CACHE_MAX_FILES)])
-    for stale in expired:
+    def discard_entry(path: Path) -> bool:
         try:
-            stale.unlink(missing_ok=True)
-            stale.with_suffix(".json").unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
         except OSError:
-            continue
+            return False
+        try:
+            path.with_suffix(".json").unlink(missing_ok=True)
+        except OSError:
+            pass  # The orphan-sidecar sweep below will retry it.
+        return True
+
+    retained = [path for path in expired if not discard_entry(path)] + retained
+
+    retained_sizes = []
+    for path in retained:
+        try:
+            metadata = path.with_suffix(".json")
+            retained_sizes.append(
+                path.stat().st_size
+                + (metadata.stat().st_size if metadata.exists() else 0))
+        except FileNotFoundError:
+            retained_sizes.append(0)
+        except OSError:
+            return False
+    retained_bytes = sum(retained_sizes)
+    remaining_count = len(retained)
+    target_bytes = (
+        TTS_CACHE_CLEANUP_TARGET_BYTES
+        if retained_bytes + incoming_bytes >= TTS_CACHE_CLEANUP_START_BYTES
+        else TTS_CACHE_MAX_BYTES)
+    available_bytes = max(0, target_bytes - incoming_bytes)
+    available_files = TTS_CACHE_MAX_FILES - int(incoming_bytes > 0)
+    for path, size in zip(retained, retained_sizes):
+        if remaining_count <= available_files and retained_bytes <= available_bytes:
+            break
+        # Locked files do not count as freed space; try another older entry.
+        if discard_entry(path):
+            retained_bytes -= size
+            remaining_count -= 1
 
     try:
+        # An interrupted atomic cache publication can leave an unfinished file.
+        for temporary in cache_dir.glob("*.tmp"):
+            try:
+                if (re.fullmatch(r"[0-9a-f]{40}\.(?:mp3|wav|json)\..+\.tmp", temporary.name)
+                        and now - temporary.stat().st_mtime >= 60 * 60):
+                    temporary.unlink(missing_ok=True)
+            except OSError:
+                continue
         for metadata in cache_dir.glob("*.json"):
             # Check the current filesystem rather than the earlier scan: a
             # prefetch may have published audio and metadata since that scan.
@@ -293,7 +435,9 @@ def _prune_cache() -> None:
             ):
                 metadata.unlink(missing_ok=True)
     except OSError:
-        return
+        pass
+    return (retained_bytes + incoming_bytes <= TTS_CACHE_MAX_BYTES
+            and remaining_count <= available_files)
 
 
 def rate_string(multiplier: float) -> str:
@@ -708,12 +852,14 @@ class SpeechWorker(QThread):
         self._stream_audio = bool(stream_audio)
         self._continuous_stream = continuous and self._stream_audio
         self.disconnected_segments: set[int] = set()
+        self.synthesis_completed = False
         self._prefetch_only = prefetch_only
         self._trace = trace
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._synthesis_task: asyncio.Task[None] | None = None
 
     def run(self) -> None:
+        self.synthesis_completed = False
         if self._trace is not None:
             self._trace.mark(
                 "worker_started",
@@ -730,6 +876,7 @@ class SpeechWorker(QThread):
             from translators.http_client import cancellation_scope
             with cancellation_scope(self.isInterruptionRequested):
                 asyncio.run(self._run_synthesis())
+            self.synthesis_completed = not self.isInterruptionRequested()
         except asyncio.CancelledError:
             if self._trace is not None:
                 self._trace.mark("worker_cancelled")
@@ -993,6 +1140,18 @@ class SpeechWorker(QThread):
             synthesis_text = _with_foreign_pauses(synthesis_text)
         return synthesis_text
 
+    def _speech_fallback_voices(self, voice: str) -> tuple[str, ...]:
+        """Voices to try if the selected one cannot speak this text."""
+        language = self._target_language.split("-", 1)[0]
+        candidates: list[str] = []
+        for candidate in (
+            AUTOMATIC_SPEECH_VOICES.get(language),
+            EDGE_TTS_UNIVERSAL_FALLBACK_VOICE,
+        ):
+            if candidate and candidate != voice and candidate not in candidates:
+                candidates.append(candidate)
+        return tuple(candidates)
+
     async def _make_segment(
         self,
         index: int,
@@ -1147,8 +1306,10 @@ class SpeechWorker(QThread):
                 )
             if ssml_language is not None:
                 language_token = _EDGE_TTS_LANGUAGE.set(ssml_language)
+            fallback_voices = self._speech_fallback_voices(voice)
             stream_iterator = _edge_tts_stream_with_retry(
-                synthesis_text, voice, self._rate).__aiter__()
+                synthesis_text, voice, self._rate,
+                fallback_voices=fallback_voices).__aiter__()
             while True:
                 if self.isInterruptionRequested():
                     raise asyncio.CancelledError()
@@ -1317,9 +1478,7 @@ class SpeechWorker(QThread):
     def _store_temp(
         self, audio: bytes, boundaries: list, *, suffix: str = ".mp3"
     ) -> tuple[str, list]:
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-            tmp.write(audio)
-            path = Path(tmp.name)
+        path = Path(create_speech_file(audio, suffix=suffix))
         self._output_paths.append(path)
         return str(path), boundaries
 
@@ -1384,18 +1543,30 @@ class SpeechWorker(QThread):
         metadata_path: Path | None = None
         audio_published = False
         try:
+            metadata = json.dumps({
+                "audio_size": len(audio),
+                "audio_sha256": hashlib.sha256(audio).hexdigest(),
+                "boundaries": [list(b) for b in boundaries],
+            }).encode("utf-8")
+            incoming_bytes = len(audio) + len(metadata)
+            if incoming_bytes >= TTS_CACHE_CLEANUP_START_BYTES:
+                # This entry would immediately trigger its own eviction.
+                _prune_cache()
+                return
+            if not _prune_cache(incoming_bytes=incoming_bytes):
+                # Playback can continue from its temporary file when locked
+                # cache entries prevent freeing sufficient space.
+                return
             cache = _cache_dir()
             metadata_path = cache / f"{key}.json"
             _atomic_cache_write(cache / f"{key}{suffix}", audio)
             audio_published = True
             _atomic_cache_write(
                 metadata_path,
-                json.dumps({
-                    "audio_size": len(audio),
-                    "audio_sha256": hashlib.sha256(audio).hexdigest(),
-                    "boundaries": [list(b) for b in boundaries],
-                }).encode("utf-8"),
+                metadata,
             )
+            # Check immediately after publication, including concurrent writers.
+            _prune_cache()
         except OSError:
             # If publication stops between the two files, legacy metadata
             # without a checksum must not describe the replacement audio.
@@ -1406,19 +1577,15 @@ class SpeechWorker(QThread):
                     pass
 
     def cleanup_output(self) -> None:
-        """Delete temp mp3s; keep locked ones for a later cleanup retry."""
+        """Release playback files and register locked ones for periodic retry."""
         remaining = []
         for path in self._output_paths:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
+            if not release_speech_file(path):
                 remaining.append(path)
         self._output_paths = remaining
 
     def _cleanup_output_path(self, path: Path) -> None:
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
+        if not release_speech_file(path):
             return
         self._output_paths = [
             output_path
@@ -2121,6 +2288,14 @@ def _speech_segments_with_voices(
     """
     target_language = str(target_language or "ar").replace("_", "-").casefold().split("-", 1)[0]
     words = _speech_source_word_spans(text)
+
+    def chosen_voice() -> str:
+        voice = (
+            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
+            if automatic_voice else selected_voice
+        )
+        return _voice_for_target_language(voice, target_language)
+
     script_spans = words
     if not words:
         if continuous:
@@ -2128,10 +2303,7 @@ def _speech_segments_with_voices(
         else:
             segments = split_speech_text(
                 text, first_chunk_length=first_chunk_length)
-        voice = (
-            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
-            if automatic_voice else selected_voice
-        )
+        voice = chosen_voice()
         return (
             segments,
             [voice] * len(segments),
@@ -2156,10 +2328,7 @@ def _speech_segments_with_voices(
                 synthesis_text[start:end] for start, end in plan.words
             ],
         )
-        voice = (
-            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
-            if automatic_voice else selected_voice
-        )
+        voice = chosen_voice()
         return segments, [voice] * len(segments), segment_spans
 
     skip_latin = (
@@ -2178,10 +2347,7 @@ def _speech_segments_with_voices(
             segments = split_speech_text(
                 synthesis_text, first_chunk_length=first_chunk_length)
         segment_spans = _segment_word_spans(text, segments)
-        voice = (
-            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
-            if automatic_voice else selected_voice
-        )
+        voice = chosen_voice()
         return segments, [voice] * len(segments), segment_spans
 
     scripts: list[str | None] = []
@@ -2275,10 +2441,7 @@ def _speech_segments_with_voices(
         segment_spans = _segment_word_spans(
             text, segments, source_words=spoken_words
         )
-        run_voice = (
-            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
-            if automatic_voice else selected_voice
-        )
+        run_voice = chosen_voice()
         return (
             segments,
             [run_voice] * len(segments),
@@ -2293,10 +2456,7 @@ def _speech_segments_with_voices(
         combined = _normalize_latin_speech_text(text)
         segments = _split_continuous_speech_text(combined)
         segment_spans = _segment_word_spans(text, segments)
-        run_voice = (
-            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
-            if automatic_voice else selected_voice
-        )
+        run_voice = chosen_voice()
         return segments, [run_voice] * len(segments), segment_spans
 
     for start, end, script in runs:
@@ -2320,10 +2480,7 @@ def _speech_segments_with_voices(
                 source_words=_speech_source_word_spans(source_run_text),
             )
         ])
-        run_voice = (
-            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
-            if automatic_voice else selected_voice
-        )
+        run_voice = chosen_voice()
         voices.extend([run_voice] * len(run_segments))
     return segments, voices, segment_spans
 

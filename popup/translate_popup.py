@@ -27,7 +27,7 @@ from PySide6.QtCore import QEvent, QPoint, QRect, QUrl, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QContextMenuEvent, QDesktopServices, QFont, QFontMetricsF,
     QTextBlockFormat, QTextCharFormat,
-    QTextCursor, QTextDocument, QTextFormat, QTextOption,
+    QTextCursor, QTextDocument, QTextFormat, QTextImageFormat, QTextOption,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -38,7 +38,9 @@ from PySide6.QtWidgets import (
 )
 
 from .audio_stream import AudioStreamServer
+from .math_render import prepare_math_markdown, render_math_image
 from .speech_trace import SpeechTrace
+from .speech_temp import create_speech_file, release_speech_file
 from .worker import TranslateWorker
 from .chat_worker import ChatWorker
 from translators.prompt import LANGUAGE_CHOICES
@@ -51,7 +53,7 @@ from .speech_worker import (
     speech_start_offset,
     speech_word_span,
     configured_speech_rate, speech_language, speech_rate_setting_key,
-    build_latin_only_speech, learn_latin_pairs,
+    build_latin_only_speech, is_no_audio_error, learn_latin_pairs,
 )
 from config.settings import (
     configure_playback_volume,
@@ -91,13 +93,203 @@ _MUSICAL_ACCIDENTAL_AFTER_NOTE = re.compile(
     r"(?<![A-Za-z])([A-Ga-g])(?=[♭♯#♮])")
 
 
+def _fragment_is_math_image(fragment) -> bool:
+    char_format = fragment.charFormat()
+    return fragment.text() == "\ufffc" or char_format.isImageFormat()
+
+
+def _fragment_math_alt(fragment) -> str:
+    alt = fragment.charFormat().property(QTextFormat.Property.UserProperty)
+    return alt if isinstance(alt, str) else ""
+
+
+def _expanded_document_text(document, selection=None) -> str:
+    """Document/selection text with math images replaced by their alt text.
+
+    ``toPlainText`` yields U+FFFC for a typeset formula; Copy and Explain
+    should hand the reader the linearized formula (``∑ₙ₌₀∞ Âₙ(z)/n!``),
+    not the object placeholder character.
+    """
+    if selection is not None and selection.hasSelection():
+        start = min(selection.anchor(), selection.position())
+        end = max(selection.anchor(), selection.position())
+    else:
+        start = end = None
+    blocks: list[str] = []
+    block = document.begin()
+    while block.isValid():
+        block_text = block.text()
+        block_start = block.position()
+        parts: list[str] = []
+        local_qt = 0
+        iterator = block.begin()
+        while not iterator.atEnd():
+            fragment = iterator.fragment()
+            fragment_text = fragment.text()
+            # Fragment position within the block, in UTF-16 units.
+            local_qt_start = local_qt
+            local_qt_end = local_qt_start + len(
+                fragment_text.encode("utf-16-le")) // 2
+            local_qt = local_qt_end
+            if _fragment_is_math_image(fragment):
+                piece = _fragment_math_alt(fragment)
+            else:
+                piece = fragment_text
+            if start is None:
+                parts.append(piece)
+            else:
+                overlap_start = max(local_qt_start, start - block_start)
+                overlap_end = min(local_qt_end, end - block_start)
+                if overlap_end > overlap_start:
+                    if _fragment_is_math_image(fragment):
+                        parts.append(piece)
+                    else:
+                        py_start = qt_to_python_position(block_text, overlap_start)
+                        py_end = qt_to_python_position(block_text, overlap_end)
+                        parts.append(block_text[py_start:py_end])
+            iterator += 1
+        blocks.append("".join(parts))
+        block = block.next()
+    if start is None:
+        return "\n".join(blocks)
+    return "\n".join(blocks).strip("\n")
+
+
+def _speech_text_and_segments(document):
+    """Speech text plus spans where it differs in length from the document.
+
+    Typeset math is one document character (U+FFFC) but several spoken
+    characters (its alt text). The returned segments let the popup map
+    offsets between the document the reader sees and the text that is
+    spoken, so read-aloud highlighting and click-to-listen stay aligned
+    after a formula. Every non-image fragment is a 1:1 length match, so
+    only image spans need recording. ``document`` must be the document
+    whose ``toPlainText()`` the offsets refer to.
+    """
+    blocks: list[str] = []
+    doc_lengths: list[int] = []
+    speakable_blocks: list[bool] = []
+    block_expansions: list[list[tuple[int, int, int]]] = []
+    block = document.begin()
+    while block.isValid():
+        text = block.text()
+        doc_lengths.append(len(text))
+        block_format = block.blockFormat()
+        is_code = block_format.hasProperty(
+            QTextFormat.Property.BlockCodeFence
+        )
+        expansions: list[tuple[int, int, int]] = []
+        if is_code:
+            text = " " * len(text)
+        else:
+            parts: list[str] = []
+            offset = 0
+            speech_offset = 0
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                fragment_text = fragment.text()
+                char_format = fragment.charFormat()
+                is_small_peripheral_text = (
+                    char_format.hasProperty(
+                        QTextFormat.Property.FontSizeAdjustment
+                    )
+                    and char_format.property(
+                        QTextFormat.Property.FontSizeAdjustment
+                    ) < 0
+                )
+                if _fragment_is_math_image(fragment):
+                    piece = _fragment_math_alt(fragment) or " "
+                    expansions.append((offset, speech_offset, len(piece)))
+                    parts.append(piece)
+                    speech_offset += len(piece)
+                elif (
+                    char_format.fontFixedPitch()
+                    or is_small_peripheral_text
+                ):
+                    piece = " " * len(fragment_text)
+                    parts.append(piece)
+                    speech_offset += len(piece)
+                else:
+                    parts.append(fragment_text)
+                    speech_offset += len(fragment_text)
+                offset += len(fragment_text)
+                iterator += 1
+            text = "".join(parts)
+        blocks.append(text)
+        block_expansions.append(expansions)
+        speakable_blocks.append(bool(text.strip()))
+        block = block.next()
+
+    speech_parts: list[str] = []
+    segments: list[tuple[int, int, int, int]] = []
+    speech_position = 0
+    doc_position = 0
+    for index, text in enumerate(blocks):
+        for doc_offset, block_speech_offset, speech_len in block_expansions[index]:
+            segments.append((
+                speech_position + block_speech_offset,
+                doc_position + doc_offset,
+                speech_len,
+                1,
+            ))
+        speech_parts.append(text)
+        speech_position += len(text)
+        doc_position += doc_lengths[index]
+        if index + 1 < len(blocks):
+            has_terminal_punctuation = bool(re.search(
+                r"[.!?…،,;:؛]\s*$", text))
+            separator = (
+                ","
+                if (
+                    speakable_blocks[index]
+                    and speakable_blocks[index + 1]
+                    and not has_terminal_punctuation
+                )
+                else "\n"
+            )
+            speech_parts.append(separator)
+            speech_position += 1
+            doc_position += 1
+    return "".join(speech_parts), segments
+
+
+def _map_doc_offset_to_speech(segments, offset: int, *, is_end: bool = False) -> int:
+    """Document offset -> speech offset over the sparse expansion segments."""
+    delta = 0
+    for speech_start, doc_start, speech_len, doc_len in segments:
+        if offset < doc_start:
+            break
+        if doc_start <= offset < doc_start + doc_len:
+            if is_end:
+                return speech_start + speech_len
+            return speech_start
+        delta += speech_len - doc_len
+    return offset + delta
+
+
+def _map_speech_offset_to_doc(segments, offset: int, *, is_end: bool = False) -> int:
+    """Speech offset -> document offset over the sparse expansion segments."""
+    delta = 0
+    for speech_start, doc_start, speech_len, doc_len in segments:
+        if offset < speech_start:
+            break
+        if speech_start <= offset < speech_start + speech_len:
+            return doc_start + doc_len if is_end else doc_start
+        delta += speech_len - doc_len
+    return offset - delta
+
+
 def retain_live_popups(popups, *, include_hidden=False):
     """Preserve hidden popups while their worker threads are still closing."""
     live = []
     for popup in popups:
         try:
             if (include_hidden or popup.isVisible()
-                    or getattr(popup, "_close_pending", False)):
+                    or getattr(popup, "_close_pending", False)
+                    # Routed to the chat panel instead of shown: still live,
+                    # its worker may be running and signals must stay bound.
+                    or getattr(popup, "_chat_routed", False) is True):
                 live.append(popup)
         except RuntimeError:
             # A Qt window in the list may already have been deleted.
@@ -111,9 +303,18 @@ class TranslationTextEdit(QTextEdit):
     zoomRequested = Signal(float)
     explainRequested = Signal(str, str)
 
+    def copy(self) -> None:
+        cursor = self.textCursor()
+        if not cursor.hasSelection():
+            super().copy()
+            return
+        text = _expanded_document_text(self.document(), cursor)
+        if text:
+            QApplication.clipboard().setText(text)
+
     def create_context_menu(self) -> QMenu:
-        selected_text = self.textCursor().selectedText().replace(
-            "\u2029", "\n").strip()
+        selected_text = _expanded_document_text(
+            self.document(), self.textCursor()).strip()
         menu = QMenu(self)
         menu.setStyleSheet(
             "QMenu::item { font-size: 16px; padding: 9px 24px; }")
@@ -296,6 +497,9 @@ class TranslatePopup(QDialog):
         self._speech_stream_recovery_positions = {}
         self._speech_workers: list[SpeechWorker] = []
         self._speech_boundaries_finalized = False
+        self._speech_synthesis_completed = False
+        self._speech_stream_disconnected = False
+        self._speech_last_position_ms = 0
         self._speech_expected_end_offset = 0
         self._speech_recovery_attempts = 0
         self._speech_playback_has_started = False
@@ -307,6 +511,8 @@ class TranslatePopup(QDialog):
         self._speech_prefetch_worker: SpeechWorker | None = None
         self._speech_prefetch_workers: list[SpeechWorker] = []
         self._speech_prefetch_key: tuple | None = None
+        self._speech_prefetch_wait_worker: SpeechWorker | None = None
+        self._speech_allow_prefetch_wait = False
         self._speech_active = False
         self._close_pending = False
         self._speech_waiting = False
@@ -318,6 +524,7 @@ class TranslatePopup(QDialog):
         self._pending_speech_offset: int | None = None
         self._pending_highlight: tuple[int, int] | None = None
         self._speech_seek_path: str | None = None
+        self._speech_read_path: str | None = None
         self._chat_speech_document_start: int | None = None
         self._pinned = False
         self._floating_language_controls = floating_language_controls
@@ -572,7 +779,7 @@ class TranslatePopup(QDialog):
         self._player.setAudioOutput(self._audio_output)
         self._player.setPlaybackRate(self._speech_rate)
         self._player.playbackStateChanged.connect(self._on_playback_state_changed)
-        self._player.positionChanged.connect(self._update_speech_highlight)
+        self._player.positionChanged.connect(self._on_speech_position_changed)
         self._player.mediaStatusChanged.connect(self._on_media_status_changed)
         self._player.errorOccurred.connect(self._on_playback_error)
         self._speech_highlight_timer = QTimer(self)
@@ -678,7 +885,7 @@ class TranslatePopup(QDialog):
         for worker in self._translation_workers:
             if worker.isRunning():
                 worker.requestInterruption()
-        self._reset_speech_for_new_translation()
+        self._reset_speech_for_new_translation(preserve_speech_prefetch=True)
         self._worker = None
         self._source_text = source_text
         self._source_image = pil_image
@@ -833,7 +1040,9 @@ class TranslatePopup(QDialog):
         self.speak_btn.setEnabled(False)
         worker.start()
 
-    def _reset_speech_for_new_translation(self) -> None:
+    def _reset_speech_for_new_translation(
+        self, *, preserve_speech_prefetch: bool = False
+    ) -> None:
         self._close_speech_stream_server()
         self._speech_active = False
         self._speech_waiting = False
@@ -841,7 +1050,10 @@ class TranslatePopup(QDialog):
         self._pending_speech_offset = None
         self._pending_highlight = None
         self._speech_prefetch_timer.stop()
-        self._cancel_speech_prefetch()
+        self._speech_prefetch_wait_worker = None
+        self._speech_allow_prefetch_wait = False
+        if not preserve_speech_prefetch:
+            self._cancel_speech_prefetch()
         self._speech_index = 0
         self._speech_error = None
         self._speech_text_override = None
@@ -1231,8 +1443,12 @@ class TranslatePopup(QDialog):
             "QMenu { "
             f"background-color: {colors['panel']}; color: {text}; "
             f"border: 1px solid {border}; }}"
+            "QMenu::item { "
+            f"color: {text}; }}"
             "QMenu::item:selected { "
-            f"background-color: {colors['selection']}; }}"
+            f"background-color: #dbeafe; color: {text}; }}"
+            "QMenu::item:disabled { "
+            f"color: {muted}; }}"
         )
         self.result.setStyleSheet(
             "QTextEdit#translationResult { "
@@ -1893,7 +2109,8 @@ class TranslatePopup(QDialog):
         from translators.chain import _remove_nonheading_bold
 
         text = _remove_nonheading_bold(text)
-        self.result.setMarkdown(self._markdown_with_inline_notation(text))
+        prepared, math_segments = prepare_math_markdown(text)
+        self.result.setMarkdown(self._markdown_with_inline_notation(prepared))
         self._apply_code_block_style(
             self.result.document(), self.result.font().pointSizeF())
         self._apply_translation_direction()
@@ -1901,6 +2118,58 @@ class TranslatePopup(QDialog):
         self._apply_line_spacing()
         self._apply_script_font_families(self.result.document())
         self._tighten_musical_accidentals(self.result.document())
+        if math_segments:
+            self._insert_math_images(math_segments)
+
+    def _insert_math_images(self, segments) -> None:
+        """Replace math placeholder tokens with typeset formula images.
+
+        Runs after the typography passes so a display formula's centered
+        block alignment is not overwritten by the prose direction pass.
+        Each image fragment carries its linearized alt text as a user
+        property; speech and copy expand it back to words.
+        """
+        document = self.result.document()
+        widget_font = self.result.font()
+        font_px = widget_font.pixelSize()
+        if font_px <= 0:
+            font_px = widget_font.pointSizeF() * 96.0 / 72.0
+        metrics = QFontMetricsF(widget_font)
+        center_offset = (metrics.ascent() - metrics.descent()) / 2.0
+        color = QColor(_POPUP_COLORS["text"])
+        for index, segment in enumerate(segments):
+            image, width, height = render_math_image(
+                segment.latex,
+                display=segment.display,
+                font_px=font_px,
+                color=color,
+                center_offset=None if segment.display else center_offset,
+            )
+            name = f"capio-math-{index}"
+            document.addResource(
+                QTextDocument.ResourceType.ImageResource, QUrl(name), image)
+            cursor = document.find(segment.placeholder)
+            if cursor.isNull():
+                continue
+            image_format = QTextImageFormat()
+            image_format.setName(name)
+            image_format.setWidth(width)
+            image_format.setHeight(height)
+            image_format.setProperty(
+                QTextFormat.Property.UserProperty, segment.alt)
+            if not segment.display:
+                image_format.setVerticalAlignment(
+                    QTextCharFormat.VerticalAlignment.AlignMiddle)
+            cursor.removeSelectedText()
+            cursor.insertImage(image_format)
+            if segment.display:
+                block = cursor.block()
+                block_format = block.blockFormat()
+                block_format.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                block_format.setLayoutDirection(
+                    Qt.LayoutDirection.LeftToRight)
+                block_cursor = QTextCursor(block)
+                block_cursor.setBlockFormat(block_format)
 
     @staticmethod
     def _tighten_musical_accidentals(document: QTextDocument) -> None:
@@ -2243,15 +2512,27 @@ class TranslatePopup(QDialog):
             markdown_parts[index - 1] = before + "\n\n"
             markdown_parts[index + 1] = "\n\n" + after
         markdown = "".join(markdown_parts)
+
+        def _dollar_content(content: str) -> str:
+            # Leftover math that was not typeset (chat answers, malformed
+            # segments): linearize real LaTeX instead of showing raw
+            # backslash commands, but leave plain content such as "y^2"
+            # exactly as written.
+            if "\\" not in content:
+                return content
+            from translators.chain import _normalize_latex_inline
+
+            return _normalize_latex_inline(content)
+
         markdown = re.sub(
             r"(?<!\\)\$\$(.+?)(?<!\\)\$\$",
-            lambda match: match.group(1),
+            lambda match: _dollar_content(match.group(1)),
             markdown,
         )
         markdown = re.sub(
             r"(?<!\\)(?<!\$)\$(?!\$)(?=\S)([^$]*?\S)"
             r"(?<!\\)(?<!\$)\$(?!\$)",
-            lambda match: match.group(1),
+            lambda match: _dollar_content(match.group(1)),
             markdown,
         )
         return re.sub(
@@ -2263,63 +2544,19 @@ class TranslatePopup(QDialog):
 
     @staticmethod
     def _speech_text_from_document(document: QTextDocument) -> str:
-        blocks = []
-        speakable_blocks = []
-        block = document.begin()
-        while block.isValid():
-            text = block.text()
-            block_format = block.blockFormat()
-            is_code = block_format.hasProperty(
-                QTextFormat.Property.BlockCodeFence
-            )
-            if is_code:
-                text = " " * len(text)
-            else:
-                characters = list(text)
-                offset = 0
-                iterator = block.begin()
-                while not iterator.atEnd():
-                    fragment = iterator.fragment()
-                    fragment_text = fragment.text()
-                    char_format = fragment.charFormat()
-                    is_small_peripheral_text = (
-                        char_format.hasProperty(
-                            QTextFormat.Property.FontSizeAdjustment
-                        )
-                        and char_format.property(
-                            QTextFormat.Property.FontSizeAdjustment
-                        ) < 0
-                    )
-                    if (
-                        char_format.fontFixedPitch()
-                        or is_small_peripheral_text
-                    ):
-                        characters[offset:offset + len(fragment_text)] = (
-                            " " * len(fragment_text))
-                    offset += len(fragment_text)
-                    iterator += 1
-                text = "".join(characters)
-            blocks.append(text)
-            speakable_blocks.append(bool(text.strip()))
-            block = block.next()
+        text, _segments = _speech_text_and_segments(document)
+        return text
 
-        speech_parts = []
-        for index, text in enumerate(blocks):
-            speech_parts.append(text)
-            if index + 1 < len(blocks):
-                has_terminal_punctuation = bool(re.search(
-                    r"[.!?…،,;:؛]\s*$", text))
-                separator = (
-                    ","
-                    if (
-                        speakable_blocks[index]
-                        and speakable_blocks[index + 1]
-                        and not has_terminal_punctuation
-                    )
-                    else "\n"
-                )
-                speech_parts.append(separator)
-        return "".join(speech_parts)
+    def _doc_speech_segments(self):
+        """Expansion spans aligning document offsets with speech offsets."""
+        document = self.result.document()
+        revision = document.revision()
+        cached = getattr(self, "_speech_segments_cache", None)
+        if cached is not None and cached[0] == revision:
+            return cached[1]
+        _text, segments = _speech_text_and_segments(document)
+        self._speech_segments_cache = (revision, segments)
+        return segments
 
     def _speech_idle_label(self) -> str:
         return (
@@ -2998,6 +3235,8 @@ class TranslatePopup(QDialog):
         if self._speech_active:
             self._speech_start_offset = self._current_speech_offset()
             self._speech_active = False
+            self._speech_prefetch_wait_worker = None
+            self._speech_allow_prefetch_wait = False
             self._pending_speech_offset = None
             self._pending_highlight = None
             self._close_speech_stream_server()
@@ -3046,8 +3285,17 @@ class TranslatePopup(QDialog):
         self._speech_text_override = None
         text = self.result.toPlainText()
         position = qt_to_python_position(text, position)
-        self._speech_start_offset = speech_start_offset(text, position)
-        if self._speech_start_offset < len(text):
+        segments = self._doc_speech_segments()
+        if position < len(text) and text[position] == "\ufffc":
+            # Clicked a typeset formula: start at its spoken alt text.
+            doc_word_start, doc_word_end = position, position + 1
+        else:
+            doc_word_start = speech_start_offset(text, position)
+            doc_word_start, doc_word_end = speech_word_span(
+                text, doc_word_start)
+        self._speech_start_offset = _map_doc_offset_to_speech(
+            segments, doc_word_start)
+        if doc_word_start < len(text):
             if not self._speech_active or self._speech_trace is None:
                 self._speech_trace = SpeechTrace("translation-word-click")
             self._speech_trace.mark(
@@ -3055,8 +3303,9 @@ class TranslatePopup(QDialog):
                 once=False,
                 position=self._speech_start_offset,
             )
-            word_start, word_end = speech_word_span(
-                text, self._speech_start_offset)
+            word_start = self._speech_start_offset
+            word_end = _map_doc_offset_to_speech(
+                segments, doc_word_end, is_end=True)
             self._pending_highlight = (word_start, word_end)
             if self._speech_active:
                 self._pending_speech_offset = self._speech_start_offset
@@ -3173,15 +3422,8 @@ class TranslatePopup(QDialog):
         # Stage the cached audio as a plain temp file and play THAT: files
         # seek natively, join the existing temp-file lifecycle, and never
         # block the UI the way pushing megabytes through a live stream can.
-        import tempfile
         try:
-            with tempfile.NamedTemporaryFile(
-                prefix="harmony-speech-seek",
-                suffix=".mp3",
-                delete=False,
-            ) as tmp:
-                tmp.write(audio)
-                seek_path = tmp.name
+            seek_path = create_speech_file(audio)
         except OSError:
             return False
         previous_seek = self._speech_seek_path
@@ -3228,6 +3470,8 @@ class TranslatePopup(QDialog):
         self, start_offset: int, *, trigger: str = "speech-request"
     ) -> None:
         self._speech_recovery_attempts = 0
+        self._speech_prefetch_wait_worker = None
+        self._speech_allow_prefetch_wait = trigger == "successive-reading"
         self._speech_prefetch_timer.stop()
         if trigger != "translation-word-click":
             self._speech_trace = SpeechTrace(trigger)
@@ -3354,15 +3598,8 @@ class TranslatePopup(QDialog):
         self._player.stop()
         self._pending_player_position_ms = None
         self._pending_player_source = None
-        import tempfile
         try:
-            with tempfile.NamedTemporaryFile(
-                prefix="harmony-speech-read",
-                suffix=".mp3",
-                delete=False,
-            ) as tmp:
-                tmp.write(audio)
-                read_path = tmp.name
+            read_path = create_speech_file(audio)
         except OSError:
             return False
         previous_read = getattr(self, "_speech_read_path", None)
@@ -3401,6 +3638,9 @@ class TranslatePopup(QDialog):
         self._speech_segment_end_pending_index = None
         self._speech_stream_recovery_positions = {}
         self._speech_boundaries_finalized = False
+        self._speech_synthesis_completed = False
+        self._speech_stream_disconnected = False
+        self._speech_last_position_ms = 0
         self._speech_playback_has_started = False
         self._speech_progress_position = None
         self._speech_last_highlight = None
@@ -3438,6 +3678,8 @@ class TranslatePopup(QDialog):
             and self._speech_text_override is None
             and self._try_play_cached_full_text(text)
         ):
+            return
+        if self._wait_for_page_speech_prefetch(text, start_offset):
             return
         # A fresh press always starts its own synthesis. Attaching the player
         # to a live background synthesis mid-flight (adopt) proved unstable
@@ -3554,9 +3796,7 @@ class TranslatePopup(QDialog):
         kwargs = self._speech_worker_kwargs(text, source_offset)
         # A page is always in the translation language, even if chat is open.
         kwargs["target_language"] = speech_language(self.settings)
-        key = (text, kwargs["voice"], kwargs["automatic_voice"],
-               kwargs["target_language"], kwargs["read_latin_words"],
-               kwargs["latin_only"], tuple(sorted(kwargs["glossary"].items())))
+        key = self._speech_prefetch_request_key(text, kwargs)
         current = self._speech_prefetch_worker
         if key == self._speech_prefetch_key and current is not None and current.isRunning():
             return
@@ -3572,7 +3812,46 @@ class TranslatePopup(QDialog):
         worker.finished.connect(self._on_speech_prefetch_finished)
         worker.start()
 
+    @staticmethod
+    def _speech_prefetch_request_key(text: str, kwargs: dict) -> tuple:
+        return (text, kwargs["voice"], kwargs["automatic_voice"],
+                kwargs["target_language"], kwargs["read_latin_words"],
+                kwargs["latin_only"], tuple(sorted(kwargs["glossary"].items())))
+
+    def _wait_for_page_speech_prefetch(self, text: str, start_offset: int) -> bool:
+        """Give an identical next-page request a short chance to fill the cache.
+
+        Playback only uses the completed file. Never attach a second reader
+        to an in-flight audio stream, and never wait indefinitely on a request.
+        """
+        allowed = self._speech_allow_prefetch_wait
+        self._speech_allow_prefetch_wait = False
+        worker = self._speech_prefetch_worker
+        if (not allowed or start_offset != 0 or worker is None
+                or not worker.isRunning() or worker.isInterruptionRequested()
+                or self._speech_text_override is not None):
+            return False
+        kwargs = self._speech_worker_kwargs(text, self._speech_start_offset)
+        if self._speech_prefetch_key != self._speech_prefetch_request_key(text, kwargs):
+            return False
+        self._speech_prefetch_wait_worker = worker
+        self._speech_waiting = True
+        self.spin.setText("Preparing the next page's speech…")
+        self.spin.show()
+        self.speak_btn.setEnabled(True)
+        self.speak_btn.setText("Stop")
+
+        def resume_if_still_waiting():
+            if (self._speech_prefetch_wait_worker is worker
+                    and self._speech_active and not self._close_pending):
+                self._cancel_speech_prefetch()
+                self._begin_speech(0)
+
+        QTimer.singleShot(1500, self, resume_if_still_waiting)
+        return True
+
     def _cancel_speech_prefetch(self) -> None:
+        self._speech_prefetch_wait_worker = None
         worker = self._speech_prefetch_worker
         self._speech_prefetch_worker = None
         self._speech_prefetch_key = None
@@ -3602,21 +3881,22 @@ class TranslatePopup(QDialog):
         # A finished prefetch already wrote the disk cache; drop the worker,
         # keep the cache. A later prefetch for the same text is a cheap
         # cache hit, not a new synthesis.
+        resume_page = self._speech_prefetch_wait_worker is worker
         self._cancel_speech_prefetch()
+        if resume_page and self._speech_active and not self._close_pending:
+            self._begin_speech(0)
         self._continue_pending_close()
 
     def _on_speech_segment_ready(self, index: int, path: str) -> None:
         worker = self.sender()
         if worker is not None and worker is not self._speech_worker:
-            from pathlib import Path
-            Path(path).unlink(missing_ok=True)
+            release_speech_file(path)
             return
         if self._speech_trace is not None:
             self._speech_trace.mark(
                 "speech_segment_ready", once=False, segment=index)
         if not self._speech_active:
-            from pathlib import Path
-            Path(path).unlink(missing_ok=True)
+            release_speech_file(path)
             return
         self._speech_paths[index] = path
         if self._play_pending_speech_offset():
@@ -3703,6 +3983,7 @@ class TranslatePopup(QDialog):
         self._play_speech_source(QUrl.fromLocalFile(path), position_ms)
 
     def _play_speech_source(self, source: QUrl, position_ms: int = 0) -> None:
+        self._speech_last_position_ms = position_ms
         if self._player.source() != source:
             self._speech_playback_has_started = False
         if self._speech_trace is not None:
@@ -3738,6 +4019,11 @@ class TranslatePopup(QDialog):
                 self._player.play()
         self._speech_highlight_timer.start()
         self._speech_trace_sample_ns = 0
+        self._update_speech_highlight()
+
+    def _on_speech_position_changed(self, position_ms: int) -> None:
+        if self._speech_active and position_ms > 0:
+            self._speech_last_position_ms = position_ms
         self._update_speech_highlight()
 
     def _update_speech_highlight(self) -> None:
@@ -3825,15 +4111,23 @@ class TranslatePopup(QDialog):
         )
 
     def _highlight_translation_range(self, start: int, end: int) -> None:
+        # ``start``/``end`` are speech-text offsets (word boundaries and
+        # click placeholders live in that domain); map them onto the
+        # document the reader sees, where a formula is a single character.
         marker = (start, end, self.result.document().revision())
         if self._speech_last_highlight == marker:
             return
         self._speech_last_highlight = marker
         source_text = self.result.toPlainText()
+        segments = self._doc_speech_segments()
+        doc_start = _map_speech_offset_to_doc(segments, start)
+        doc_end = _map_speech_offset_to_doc(segments, end, is_end=True)
+        doc_start = max(0, min(doc_start, len(source_text)))
+        doc_end = max(doc_start, min(doc_end, len(source_text)))
         cursor = self.result.textCursor()
-        cursor.setPosition(python_to_qt_position(source_text, start))
+        cursor.setPosition(python_to_qt_position(source_text, doc_start))
         cursor.setPosition(
-            python_to_qt_position(source_text, end),
+            python_to_qt_position(source_text, doc_end),
             QTextCursor.MoveMode.KeepAnchor,
         )
         selection = QTextEdit.ExtraSelection()
@@ -3917,12 +4211,16 @@ class TranslatePopup(QDialog):
         sender = self.sender()
         if sender is not None and sender is not self._speech_worker:
             return
-        self._speech_error = error
+        self._speech_error = None if is_no_audio_error(error) else error
         if self._speech_trace is not None:
             self._speech_trace.mark(
                 "speech_error")
-        if self._player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
-            self._finish_speech(error)
+        if is_no_audio_error(error):
+            # Retries already happened in the worker; stop quietly instead of
+            # exposing the transient message or triggering another recovery.
+            self._finish_speech()
+        elif self._player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+            self._finish_speech(self._speech_error)
 
     def _on_speech_worker_finished(self) -> None:
         worker = self.sender()
@@ -3936,13 +4234,15 @@ class TranslatePopup(QDialog):
             self._continue_pending_close()
             return
         interrupted = worker.isInterruptionRequested()
+        self._speech_synthesis_completed = worker.synthesis_completed and not interrupted
+        self._speech_stream_disconnected = bool(worker.disconnected_segments)
         if self._speech_trace is not None:
             self._speech_trace.mark(
                 "popup_worker_finished",
                 once=False,
                 interrupted=interrupted,
             )
-        if interrupted:
+        if interrupted or not self._speech_active:
             worker.cleanup_output()
         self._speech_worker = None
         worker.deleteLater()
@@ -4079,13 +4379,18 @@ class TranslatePopup(QDialog):
         if self._speech_error:
             self._finish_speech(self._speech_error)
             return
-        boundaries = self._speech_boundaries.get(0, [])
-        position_ticks = self._player.position() * 10_000
-        complete = not boundaries or (
-            self._speech_boundaries_finalized
-            and boundaries[-1][3] >= self._speech_expected_end_offset
-            and position_ticks + 2_500_000 >= boundaries[-1][0] + boundaries[-1][1])
-        if complete:
+        # Word timing is for highlighting, not for detecting media completion.
+        # On Windows the player position may already be zero at EndOfMedia;
+        # Edge's final word timestamps may also extend past decoded audio.
+        # Successful synthesis + natural EOF must not restart the last words.
+        worker = self._speech_worker
+        # EndOfMedia can arrive before Qt delivers the worker's finished signal.
+        completed = self._speech_synthesis_completed
+        disconnected = self._speech_stream_disconnected
+        if worker is not None and not worker.isRunning():
+            completed = worker.synthesis_completed and not worker.isInterruptionRequested()
+            disconnected = bool(worker.disconnected_segments)
+        if completed and not disconnected:
             self._finish_speech()
         else:
             self._recover_speech_playback("Audio stream ended before the text was finished.")
@@ -4119,7 +4424,7 @@ class TranslatePopup(QDialog):
             self._finish_speech(reason)
             return
         self._speech_recovery_attempts += 1
-        position_ms = self._player.position()
+        position_ms = max(self._player.position(), self._speech_last_position_ms)
         path = self._speech_paths.get(self._speech_index)
         if path is not None and self._speech_playing_stream_index is not None:
             # Switch a failed non-seekable stream to its already prepared file.
@@ -4139,7 +4444,13 @@ class TranslatePopup(QDialog):
             self._begin_speech(offset)
 
     def _finish_speech(self, error: str | None = None) -> None:
+        if is_no_audio_error(error):
+            # A transient empty response is not actionable; retries already
+            # happened in the worker, so end the read quietly.
+            error = None
         self._speech_active = False
+        self._speech_prefetch_wait_worker = None
+        self._speech_allow_prefetch_wait = False
         self._speech_waiting = False
         self._speech_playing_continuous_stream = False
         self._speech_stream_end_pending = False
@@ -4212,17 +4523,16 @@ class TranslatePopup(QDialog):
                 server.abort_all()
 
     def _clear_speech_files(self) -> None:
-        from pathlib import Path
         remaining = []
-        paths = self._stale_speech_paths + list(self._speech_paths.values())
-        for path in paths:
-            try:
-                Path(path).unlink(missing_ok=True)
-            except OSError:
+        paths = self._stale_speech_paths + list(self._speech_paths.values()) + [
+            self._speech_read_path, self._speech_seek_path]
+        for path in set(paths) - {None}:
+            if not release_speech_file(path):
                 remaining.append(path)
         self._stale_speech_paths = remaining
         self._speech_paths.clear()
         self._speech_seek_path = None
+        self._speech_read_path = None
 
     def _continue_pending_close(self) -> None:
         if not self._close_pending:
@@ -4242,7 +4552,8 @@ class TranslatePopup(QDialog):
         QTimer.singleShot(0, self.close)
 
     def _copy(self) -> None:
-        QApplication.clipboard().setText(self.result.toPlainText())
+        QApplication.clipboard().setText(
+            _expanded_document_text(self.result.document()))
 
     def _toggle_pin(self) -> None:
         self._pinned = self.pin_btn.isChecked()
