@@ -221,8 +221,10 @@ class ChatPanel(QWidget):
         self._speech_paused = False
         self._speech_rate = self._configured_speech_rate(
             self._settings_provider())
-        self._speech_highlight_background = QColor("#26354A")
-        self._speech_highlight_foreground = QColor("#FFFFFF")
+        # Same yellow as the translation popup's spoken-word highlight, so
+        # the moving word is equally visible here on the dark panel.
+        self._speech_highlight_background = QColor("#fff176")
+        self._speech_highlight_foreground = QColor("#222831")
 
         self.setObjectName("standaloneChatPanel")
         layout = QVBoxLayout(self)
@@ -704,7 +706,11 @@ class ChatPanel(QWidget):
         self.context_notice.hide()
 
     def apply_theme(self, colors: dict[str, str]) -> None:
-        self._speech_highlight_background = QColor(colors["selection"])
+        # Speech highlight stays the popup's yellow in every theme (the
+        # theme selection color was too close to the panel background to
+        # see while reading); text-selection colors below still track it.
+        self._speech_highlight_background = QColor("#fff176")
+        self._speech_highlight_foreground = QColor("#222831")
         selection_text = (
             "#222831" if QColor(colors["selection"]).lightness() >= 128
             else colors["text"]

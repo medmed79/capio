@@ -3688,14 +3688,30 @@ class MainWindow(QMainWindow):
         self._chat_panel.show_translation(
             getattr(popup, "_source_text", "") or "", translated, badge)
 
+    def _chat_highlight_popup_matches(self, popup) -> bool:
+        """Whether this popup's speech should be mirrored onto the chat.
+
+        Normally that is the chat-routed popup. It also applies when the
+        popup is visible (Chat Tr. off) but the chat panel still displays
+        that exact translation from when it was routed -- the highlight
+        then follows the spoken word in both windows.
+        """
+        if getattr(self, "_chat_translation_popup", None) is popup:
+            return True
+        panel = self._chat_panel
+        if panel is None:
+            return False
+        text = getattr(popup, "_translation_text", "").strip()
+        return bool(text and text == getattr(panel, "_translation_context", "").strip())
+
     def _highlight_chat_translation(self, popup, start: int, end: int) -> None:
-        if getattr(self, "_chat_translation_popup", None) is not popup:
+        if not self._chat_highlight_popup_matches(popup):
             return
         if self._chat_panel is not None:
             self._chat_panel.highlight_routed_speech_range(start, end)
 
     def _clear_chat_highlight(self, popup) -> None:
-        if getattr(self, "_chat_translation_popup", None) is not popup:
+        if not self._chat_highlight_popup_matches(popup):
             return
         if self._chat_panel is not None:
             self._chat_panel.clear_routed_speech_highlight()
