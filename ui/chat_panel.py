@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent, QPoint, QTimer, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QMouseEvent,
+    QFontMetricsF,
     QTextCharFormat,
     QTextCursor,
     QTextFormat,
@@ -190,6 +191,7 @@ class ChatPanel(QWidget):
         # popup's word highlight while successive reading speaks it.
         self._routed_speech_text = ""
         self._routed_speech_document_start: int | None = None
+        self._theme_colors: dict[str, str] | None = None
         try:
             self._chat_font_size = float(
                 self._settings_provider().get("chat_font_size", 12.0))
@@ -713,6 +715,7 @@ class ChatPanel(QWidget):
         self.context_notice.hide()
 
     def apply_theme(self, colors: dict[str, str]) -> None:
+        self._theme_colors = dict(colors)
         # Speech highlight stays the translucent yellow wash in every theme
         # (the theme selection color was too close to the panel background
         # to see while reading); text-selection colors below still track it.
@@ -1213,6 +1216,60 @@ class ChatPanel(QWidget):
         self._routed_speech_text = ""
         self._routed_speech_document_start = None
 
+    def _apply_code_block_style(self) -> None:
+        """Style fenced code blocks like the popup does.
+
+        The transcript's plain setMarkdown leaves code as ordinary prose;
+        the popup's grey, fixed-pitch blocks are how the reader is meant
+        to see examples (LilyPond/LaTeX) in detail. Mirror that here with
+        theme-aware colors, without touching the text itself.
+        """
+        document = self.transcript.document()
+        colors = self._theme_colors or {}
+        selection = QColor(colors.get("selection", "#e7edf3"))
+        if selection.lightness() >= 128:
+            code_background = QColor("#e7edf3")
+            code_foreground = QColor("#36566f")
+        else:
+            code_background = selection
+            code_foreground = QColor(colors.get("text", "#F0F6FC"))
+        base_size = self.transcript.font().pointSizeF()
+        if base_size <= 0:
+            base_size = 12.0
+        code_size = max(9.0, base_size * 0.85)
+        code_gap = max(1.0, QFontMetricsF(document.defaultFont()).lineSpacing())
+        previous_is_code = False
+        block = document.begin()
+        while block.isValid():
+            block_format = block.blockFormat()
+            is_code = block_format.hasProperty(
+                QTextFormat.Property.BlockCodeFence)
+            next_block = block.next()
+            next_is_code = (
+                next_block.isValid()
+                and next_block.blockFormat().hasProperty(
+                    QTextFormat.Property.BlockCodeFence)
+            )
+            if is_code:
+                block_format.setBackground(code_background)
+                block_format.setLeftMargin(10)
+                block_format.setRightMargin(10)
+                block_format.setNonBreakableLines(False)
+                block_format.setTopMargin(
+                    code_gap if not previous_is_code else 0)
+                block_format.setBottomMargin(
+                    code_gap if not next_is_code else 0)
+                cursor = QTextCursor(block)
+                cursor.setBlockFormat(block_format)
+                cursor.select(QTextCursor.SelectionType.BlockUnderCursor)
+                char_format = QTextCharFormat()
+                char_format.setFontPointSize(code_size)
+                char_format.setFontFixedPitch(True)
+                char_format.setForeground(code_foreground)
+                cursor.mergeCharFormat(char_format)
+            previous_is_code = is_code
+            block = next_block
+
     def _render(self) -> None:
         settings = self._settings_provider()
         target_language = str(settings.get("target_language", "ar"))
@@ -1266,6 +1323,7 @@ class ChatPanel(QWidget):
             else:
                 blocks.append(f"**Error**\n\n{text}")
         self.transcript.setMarkdown("\n\n---\n\n".join(blocks))
+        self._apply_code_block_style()
         self._rendered_streaming_response = (
             self._streaming_response if self._worker is not None else "")
         self.transcript.verticalScrollBar().setValue(
@@ -1397,8 +1455,29 @@ class ChatPanel(QWidget):
     def _on_transcript_background_clicked(self, position: int) -> None:
         self._toggle_message_speech(position)
 
-    @staticmethod
-    def _speech_block_text(block) -> str:
+    _CODE_STRONG_RE = re.compile(
+        r"(^|\s)(clef\s+\w+|key\s+[\w#]+\s+(major|minor)|timeSignatureFraction"
+        r"|set\s+Staff\.|<<|>>|\\(relative|clef|key|time|set|new|context)\b)")
+    _CODE_TOKEN_RE = re.compile(
+        r"^([a-g](?:isis|eses|is|es|s)?[,']*\d*|[<>()\[\]{}|\\/+.:=-]+"
+        r"|\d+/\d+|clef|bass|treble|major|minor|key|set|Staff\.[\w.]+)$")
+
+    @classmethod
+    def _looks_like_code_block(cls, text: str) -> bool:
+        """Heuristic for unfenced LilyPond/LaTeX listings in prose flow.
+
+        Requires a strong code marker (``clef ...``, ``Staff.``, ``<<``…)
+        plus a majority of code-like tokens, so ordinary sentences that
+        merely mention those words are still read aloud.
+        """
+        tokens = text.split()
+        if len(tokens) < 3 or not cls._CODE_STRONG_RE.search(text):
+            return False
+        codeish = sum(1 for token in tokens if cls._CODE_TOKEN_RE.match(token))
+        return codeish / len(tokens) >= 0.5
+
+    @classmethod
+    def _speech_block_text(cls, block) -> str:
         """Block text as it should be spoken, mirroring the popup.
 
         Code fences (LilyPond/LaTeX listings in translations) and
@@ -1417,7 +1496,10 @@ class ChatPanel(QWidget):
                 " " * len(text)
                 if fragment.charFormat().fontFixedPitch() else text)
             iterator += 1
-        return "".join(parts)
+        joined = "".join(parts)
+        if cls._looks_like_code_block(joined):
+            return " " * len(joined)
+        return joined
 
     def _start_speech_from_position(
         self, position: int, *, whole_message: bool = False,
