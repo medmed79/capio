@@ -185,6 +185,10 @@ class ChatPanel(QWidget):
         # it instead of piling up. Real Q&A entries are never tracked here.
         self._routed_entry_indexes: set[int] = set()
         self._routed_message_indexes: set[int] = set()
+        # Document span of the latest routed translation, for mirroring the
+        # popup's word highlight while successive reading speaks it.
+        self._routed_speech_text = ""
+        self._routed_speech_document_start: int | None = None
         try:
             self._chat_font_size = float(
                 self._settings_provider().get("chat_font_size", 12.0))
@@ -442,6 +446,8 @@ class ChatPanel(QWidget):
             ]
         self._routed_entry_indexes.clear()
         self._routed_message_indexes.clear()
+        self._routed_speech_text = ""
+        self._routed_speech_document_start = None
         self._translation_entry_index = None
 
     def _append_routed(
@@ -453,8 +459,17 @@ class ChatPanel(QWidget):
             self._messages.append(message)
             self._routed_message_indexes.add(len(self._messages) - 1)
 
+    @staticmethod
+    def _is_translation_badge_text(text: str) -> bool:
+        badge = text.strip()
+        return bool(
+            badge and "\n" not in badge and len(badge) <= 90
+            and re.search(r"·\s*\d+(?:\.\d+)?s$", badge))
+
     def show_translation_pending(self, source_text: str = "") -> None:
         self._forget_routed_translations()
+        self._routed_speech_text = ""
+        self._routed_speech_document_start = None
         self._stop_speech()
         source = source_text.strip()
         if source:
@@ -488,7 +503,81 @@ class ChatPanel(QWidget):
         self._messages.append({"role": "assistant", "content": translated})
         self._routed_message_indexes.add(len(self._messages) - 1)
         self._render()
+        self._capture_routed_translation_span()
         self._update_explain_button_state()
+
+    def _capture_routed_translation_span(self) -> None:
+        """Remember where the latest routed translation sits in the document.
+
+        The popup highlights by speech-text offsets; mapping them onto this
+        transcript needs the document position of the translation's first
+        block and the exact block text the offsets count over.
+        """
+        self._routed_speech_text = ""
+        self._routed_speech_document_start = None
+        document = self.transcript.document()
+        blocks = []
+        block = document.begin()
+        while block.isValid():
+            blocks.append(block)
+            block = block.next()
+        markers = {"You", "Chat", "Translation", "Chat (incomplete)", "Error"}
+        heading = next(
+            (i for i in range(len(blocks) - 1, -1, -1)
+             if blocks[i].text().strip() == "Translation"),
+            None,
+        )
+        if heading is None:
+            return
+        collected = []
+        for block in blocks[heading + 1:]:
+            if block.text().strip() in markers:
+                break
+            if not block.text().strip():
+                continue
+            if not collected and self._is_translation_badge_text(block.text()):
+                continue
+            collected.append(block)
+        if not collected:
+            return
+        self._routed_speech_document_start = collected[0].position()
+        self._routed_speech_text = "\n".join(b.text() for b in collected)
+
+    def highlight_routed_speech_range(self, start: int, end: int) -> None:
+        """Mirror the popup's spoken-word highlight onto the translation."""
+        if self._routed_speech_document_start is None or not self._routed_speech_text:
+            return
+        if self._speech_active:
+            return  # this panel's own read owns the highlight
+        text = self._routed_speech_text
+        start = max(0, min(int(start), len(text)))
+        end = max(start, min(int(end), len(text)))
+        cursor = QTextCursor(self.transcript.document())
+        cursor.setPosition(
+            self._routed_speech_document_start
+            + python_to_qt_position(text, start))
+        cursor.setPosition(
+            self._routed_speech_document_start
+            + python_to_qt_position(text, end),
+            QTextCursor.MoveMode.KeepAnchor)
+        selection = QTextEdit.ExtraSelection()
+        selection.cursor = cursor
+        text_format = QTextCharFormat()
+        text_format.setBackground(self._speech_highlight_background)
+        text_format.setForeground(self._speech_highlight_foreground)
+        selection.format = text_format
+        self.transcript.setExtraSelections([selection])
+        target_rect = self.transcript.cursorRect(cursor)
+        if not self.transcript.viewport().rect().contains(target_rect.center()):
+            self.transcript.setTextCursor(cursor)
+            self.transcript.ensureCursorVisible()
+
+    def clear_routed_speech_highlight(self) -> None:
+        if self._speech_active:
+            return
+        self._routed_speech_text = ""
+        self._routed_speech_document_start = None
+        self.transcript.setExtraSelections([])
 
     def show_translation_failed(self, error: str) -> None:
         index = self._translation_entry_index
@@ -1005,6 +1094,8 @@ class ChatPanel(QWidget):
         self._translation_entry_index = None
         self._routed_entry_indexes.clear()
         self._routed_message_indexes.clear()
+        self._routed_speech_text = ""
+        self._routed_speech_document_start = None
 
     def _render(self) -> None:
         settings = self._settings_provider()
@@ -1196,11 +1287,9 @@ class ChatPanel(QWidget):
             # eye, not text to read aloud: drop it from the speech blocks
             # so clicks and Read-aloud start at the translation itself.
             for position, block in enumerate(content_blocks):
-                badge = block.text().strip()
-                if not badge:
+                if not block.text().strip():
                     continue
-                if ("\n" not in badge and len(badge) <= 90
-                        and re.search(r"·\s*\d+(?:\.\d+)?s$", badge)):
+                if self._is_translation_badge_text(block.text()):
                     del content_blocks[position]
                 break
         return role, marker.position(), cursor, content_blocks

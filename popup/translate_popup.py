@@ -454,6 +454,9 @@ class TranslatePopup(QDialog):
     # Fires when this popup actually starts audible playback, so the main
     # window can stop any other voice (chat panel / another popup).
     speechStarted = Signal()
+    # Word range (speech-text offsets) currently highlighted during a read,
+    # so the main window can mirror it onto the chat transcript.
+    speechHighlightChanged = Signal(int, int)
     explanationRequested = Signal(str, str)
 
     def __init__(self, settings: dict, source_text: str | None = None,
@@ -4123,6 +4126,7 @@ class TranslatePopup(QDialog):
         if self._speech_last_highlight == marker:
             return
         self._speech_last_highlight = marker
+        self.speechHighlightChanged.emit(start, end)
         source_text = self.result.toPlainText()
         segments = self._doc_speech_segments()
         doc_start = _map_speech_offset_to_doc(segments, start)

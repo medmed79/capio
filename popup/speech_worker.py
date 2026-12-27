@@ -201,6 +201,49 @@ EDGE_TTS_PREFERRED_LANGUAGE_CODES = frozenset(
 # used only when the selected voice cannot pronounce the text, so switching
 # the translation language never leaves the reader with silent playback.
 EDGE_TTS_UNIVERSAL_FALLBACK_VOICE = "en-US-AvaMultilingualNeural"
+# Multilingual voices that synthesize fine through edge-tts but are missing
+# from the list_voices() catalogue (verified by direct synthesis: French
+# text for Vivienne/Remy, German for Florian). Merged into every loaded
+# voice list so they appear in the menus alongside the listed ones.
+EDGE_TTS_EXTRA_MULTILINGUAL_VOICES = (
+    {
+        "ShortName": "fr-FR-VivienneMultilingualNeural",
+        "FriendlyName": (
+            "Microsoft VivienneMultilingual Online (Natural) "
+            "- French (France)"),
+        "Locale": "fr-FR",
+        "Gender": "Female",
+    },
+    {
+        "ShortName": "fr-FR-RemyMultilingualNeural",
+        "FriendlyName": (
+            "Microsoft RemyMultilingual Online (Natural) "
+            "- French (France)"),
+        "Locale": "fr-FR",
+        "Gender": "Male",
+    },
+    {
+        "ShortName": "de-DE-FlorianMultilingualNeural",
+        "FriendlyName": (
+            "Microsoft FlorianMultilingual Online (Natural) "
+            "- German (Germany)"),
+        "Locale": "de-DE",
+        "Gender": "Male",
+    },
+)
+
+
+def merge_extra_multilingual_voices(voices):
+    """Append curated multilingual voices the service list omits."""
+    merged = list(voices)
+    seen = {
+        voice.get("ShortName")
+        for voice in merged if isinstance(voice, dict)
+    }
+    for extra in EDGE_TTS_EXTRA_MULTILINGUAL_VOICES:
+        if extra["ShortName"] not in seen:
+            merged.append(dict(extra))
+    return merged
 
 
 def _voice_language(voice: str) -> str:
@@ -1630,7 +1673,7 @@ class VoiceListWorker(QThread):
         try:
             if getattr(edge_tts, "Communicate", None) is None:
                 raise RuntimeError("The edge-tts package is not installed.")
-            voices = asyncio.run(self._list())
+            voices = merge_extra_multilingual_voices(asyncio.run(self._list()))
             if not self.isInterruptionRequested():
                 self.voices_ready.emit(voices)
         except asyncio.CancelledError:
@@ -2295,11 +2338,16 @@ def _speech_segments_with_voices(
     words = _speech_source_word_spans(text)
 
     def chosen_voice() -> str:
-        voice = (
-            AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
-            if automatic_voice else selected_voice
-        )
-        return _voice_for_target_language(voice, target_language)
+        # An explicit voice choice always wins, even across languages: the
+        # reader picks e.g. a French voice for Arabic text on purpose, and
+        # silently swapping it for the default Arabic voice reads as "my
+        # choice is ignored". If the chosen voice truly cannot speak the
+        # text, the worker's no-audio fallback voices already take over at
+        # synthesis time. Automatic mode (opt-in in Settings) is the only
+        # path that picks per target language.
+        if automatic_voice:
+            return AUTOMATIC_SPEECH_VOICES.get(target_language, selected_voice)
+        return selected_voice
 
     script_spans = words
     if not words:

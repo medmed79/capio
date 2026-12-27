@@ -2570,6 +2570,9 @@ class MainWindow(QMainWindow):
                 "is not available.")
             return
         self._automatic_page_waiting_for_speech = True
+        logging.info(
+            "Successive reading: page %s translated, starting speech",
+            self._automatic_page_reading_page)
         if (
             not self._automatic_page_reading_time_timer.isActive()
             and self.settings.get(
@@ -2776,6 +2779,8 @@ class MainWindow(QMainWindow):
                                 self._translate_automatic_page(b, p, n),
                         )
             return
+        logging.info(
+            "Successive reading: prefetched translation for page %s", page_no)
         self._automatic_page_prefetch_result = (
             book, page_no, source_text, translated_text, badge,
             worker._pil_image if not source_text else None)
@@ -2845,6 +2850,17 @@ class MainWindow(QMainWindow):
             or not self._automatic_page_waiting_for_speech
         ):
             return
+        # A finish from a previous page (its navigation page has moved on)
+        # is stale and must not advance twice.
+        navigation_page = getattr(popup, "navigation_page", None)
+        if (
+            isinstance(navigation_page, int)
+            and navigation_page != self._automatic_page_reading_page
+        ):
+            return
+        logging.info(
+            "Successive reading: speech finished on page %s (error=%r)",
+            self._automatic_page_reading_page, error)
         self._automatic_page_waiting_for_speech = False
         if error:
             page_no = self._automatic_page_reading_page
@@ -3113,6 +3129,12 @@ class MainWindow(QMainWindow):
         popup.speechStarted.connect(
             lambda source_popup=popup:
                 self._stop_other_speech(source_popup))
+        popup.speechHighlightChanged.connect(
+            lambda start, end, source_popup=popup:
+                self._highlight_chat_translation(source_popup, start, end))
+        popup.speechFinished.connect(
+            lambda _error="", source_popup=popup:
+                self._clear_chat_highlight(source_popup))
         if book is not None and page_no is not None:
             popup.set_page_navigation(page_no, book.page_count())
             popup.pageNavigationRequested.connect(
@@ -3650,6 +3672,18 @@ class MainWindow(QMainWindow):
                 badge = ""
         self._chat_panel.show_translation(
             getattr(popup, "_source_text", "") or "", translated, badge)
+
+    def _highlight_chat_translation(self, popup, start: int, end: int) -> None:
+        if getattr(self, "_chat_translation_popup", None) is not popup:
+            return
+        if self._chat_panel is not None:
+            self._chat_panel.highlight_routed_speech_range(start, end)
+
+    def _clear_chat_highlight(self, popup) -> None:
+        if getattr(self, "_chat_translation_popup", None) is not popup:
+            return
+        if self._chat_panel is not None:
+            self._chat_panel.clear_routed_speech_highlight()
 
     def _mirror_translation_failed_to_chat(self, popup, error: str) -> None:
         if getattr(self, "_chat_translation_popup", None) is not popup:
