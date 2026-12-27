@@ -5714,7 +5714,7 @@ class TestReaderZoom(_GuiCase):
             self.assertEqual(highlighted[0].cursor.selectedText(), "\u0628\u0627\u0644\u0639\u0627\u0644\u0645")
             self.assertEqual(
                 highlighted[0].format.background().color().getRgb(),
-                (255, 241, 118, 165))
+                (255, 241, 118, 80))
             popup._clear_speech_highlight()
             self.assertEqual(popup.result.extraSelections(), [])
             popup._speech_active = False
@@ -5930,7 +5930,7 @@ class TestReaderZoom(_GuiCase):
             self.assertEqual(selections[0].cursor.selectedText(), "مَرْحَبًا")
             self.assertEqual(
                 selections[0].format.background().color().getRgb(),
-                (255, 241, 118, 165),
+                (255, 241, 118, 80),
             )
             self.assertFalse(
                 hasattr(popup.result, "_speech_highlight_rect"))
@@ -6053,7 +6053,7 @@ class TestReaderZoom(_GuiCase):
             self.assertEqual(highlighted[0].cursor.selectedText(), "مرحبا")
             self.assertEqual(
                 highlighted[0].format.background().color().getRgb(),
-                (255, 241, 118, 165))
+                (255, 241, 118, 80))
         finally:
             popup._speech_active = False
             popup._clear_speech_highlight()

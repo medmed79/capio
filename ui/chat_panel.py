@@ -224,7 +224,7 @@ class ChatPanel(QWidget):
         # Translucent yellow wash (like a highlighter / Photoshop multiply
         # layer): the word's own glyph colors stay on top and readable on
         # both light and dark themes, instead of an opaque fill hiding them.
-        self._speech_highlight_background = QColor(255, 241, 118, 165)
+        self._speech_highlight_background = QColor(255, 241, 118, 80)
         self._speech_highlight_foreground = QColor("#222831")
 
         self.setObjectName("standaloneChatPanel")
@@ -712,7 +712,7 @@ class ChatPanel(QWidget):
         # Speech highlight stays the translucent yellow wash in every theme
         # (the theme selection color was too close to the panel background
         # to see while reading); text-selection colors below still track it.
-        self._speech_highlight_background = QColor(255, 241, 118, 165)
+        self._speech_highlight_background = QColor(255, 241, 118, 80)
         self._speech_highlight_foreground = QColor("#222831")
         selection_text = (
             "#222831" if QColor(colors["selection"]).lightness() >= 128
