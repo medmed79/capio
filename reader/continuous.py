@@ -304,7 +304,16 @@ class ContinuousReader(QScrollArea):
         self.horizontalScrollBar().setValue(0)
         if render:
             QTimer.singleShot(0, self._ensure_visible)
+        QTimer.singleShot(0, self.center_page_horizontally)
         self.currentPageChanged.emit(0, len(self._labels))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._labels and event.size() != event.oldSize():
+            # The allocated width changed (e.g. the Chat dock beside the
+            # reader was resized): keep the current page centered in the
+            # new viewport once the scroll area layout has settled.
+            QTimer.singleShot(0, self.center_page_horizontally)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -369,8 +378,19 @@ class ContinuousReader(QScrollArea):
             lbl.setText(f"Page {i + 1} …")
         self._layout.invalidate()
         self._layout.activate()
-        if anchor is not None:
-            QTimer.singleShot(0, lambda: self._restore_anchor(anchor))
+
+        def restore_after_zoom() -> None:
+            self._restore_anchor(anchor)
+            # Center in the *allocated* viewport (beside the thumbnails
+            # panel and the Chat dock): resetting the horizontal bar to 0
+            # above left an oversized page pinned to its left edge, so its
+            # center drifted right of the viewport center by half the
+            # overflow. Both margins are equal again after centering.
+            # Deferred so the scroll area has resized its container to
+            # the new label width before label.x() is read.
+            self.center_page_horizontally()
+
+        QTimer.singleShot(0, restore_after_zoom)
         self._ensure_visible()
 
     def _anchor_state(self) -> tuple[int, float] | None:
