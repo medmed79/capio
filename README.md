@@ -13,27 +13,27 @@ translate selected text and images elsewhere on your screen.
 
 <table>
   <tr>
-    <td><img src="Capio-Preview-Reader-Russian.png" alt="Capio translating a book passage into Russian" width="100%"></td>
-    <td><img src="Capio-Preview-Reader-Italian.png" alt="Capio translating a book passage into Italian" width="100%"></td>
+    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20214850.png" alt="Capio typesetting mathematics in the Chat panel beside the original page" width="100%"></td>
+    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20215032.png" alt="Capio translating a book passage into Russian" width="100%"></td>
   </tr>
   <tr>
+    <td align="center"><sub>Typeset mathematics in the Chat panel, beside the original page.</sub></td>
     <td align="center"><sub>Read the Russian translation beside the original page.</sub></td>
-    <td align="center"><sub>Switch to Italian while keeping your place.</sub></td>
   </tr>
   <tr>
-    <td><img src="Capio-Preview-Reader-Spanish.png" alt="Capio translating a book passage into Spanish" width="100%"></td>
-    <td><img src="Capio-Preview-Reader-Arabic.png" alt="Capio translating a book passage into Arabic" width="100%"></td>
+    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20215839.png" alt="Capio translating a Russian harmony textbook into English" width="100%"></td>
+    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20220022.png" alt="Capio rendering code blocks in the Chat panel" width="100%"></td>
   </tr>
   <tr>
-    <td align="center"><sub>Follow the original as you read the Spanish translation.</sub></td>
-    <td align="center"><sub>Read an Arabic translation alongside the book.</sub></td>
+    <td align="center"><sub>Read an English translation of a Russian harmony textbook.</sub></td>
+    <td align="center"><sub>Code blocks rendered in the Chat panel.</sub></td>
   </tr>
   <tr>
-    <td><img src="Capio-Preview-Reader-Chat.png" alt="Ask the AI tutor a follow-up question about a selected passage" width="100%"></td>
+    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20220109.png" alt="Capio translation window for a selected page passage" width="100%"></td>
     <td></td>
   </tr>
   <tr>
-    <td align="center"><sub>Ask follow-up questions about the passage without leaving the reader.</sub></td>
+    <td align="center"><sub>The translation window for a selected passage.</sub></td>
     <td></td>
   </tr>
 </table>
@@ -43,12 +43,8 @@ reading without switching applications.
 
 ## Floating translator: translate what is on your screen
 
-<p align="center"><img src="Capio-Preview-Floating-Translator.png" alt="Capio's floating translator translating a Quanta Magazine article in a browser" width="720"></p>
-
 Keep the floating button available over other applications, select an area,
 then translate its text with OCR or send the image to a vision-capable model.
-
-<p align="center"><img src="Capio-Preview-Floating-Translator-Article.png" alt="Capio translating a Quanta Magazine mathematics article beside the original page" width="720"></p>
 
 ## What you can do
 

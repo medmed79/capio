@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from bisect import bisect_right
 import re
+import unicodedata
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QPoint, QTimer, Qt, QUrl, Signal
@@ -13,7 +14,9 @@ from PySide6.QtGui import (
     QFontMetricsF,
     QTextCharFormat,
     QTextCursor,
+    QTextDocument,
     QTextFormat,
+    QTextImageFormat,
     QWheelEvent,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -40,6 +43,7 @@ from ui.context_menu import style_context_menu
 from config.settings import configure_playback_volume
 from popup.chat_worker import ChatWorker
 from popup.audio_stream import AudioStreamServer
+from popup.math_render import prepare_math_markdown, render_math_image
 from popup.speech_temp import release_speech_file
 from popup.speech_worker import (
     ARABIC_VOICE,
@@ -194,6 +198,14 @@ class ChatPanel(QWidget):
         self._routed_speech_document_start: int | None = None
         self._routed_excluded_ranges: list[tuple[int, int]] = []
         self._routed_highlight_cursor = 0
+        # Raw streamed markdown of a routed translation, shown escaped
+        # until the finished translation replaces it with the render.
+        self._routed_partial_text = ""
+        self._routed_partial_timer = QTimer(self)
+        self._routed_partial_timer.setSingleShot(True)
+        self._routed_partial_timer.setInterval(30)
+        self._routed_partial_timer.timeout.connect(
+            self._flush_routed_translation_partial)
         self._speech_excluded_ranges: list[tuple[int, int]] = []
         self._theme_colors: dict[str, str] | None = None
         try:
@@ -202,6 +214,19 @@ class ChatPanel(QWidget):
         except (TypeError, ValueError):
             self._chat_font_size = 12.0
         self._chat_font_size = min(30.0, max(8.0, self._chat_font_size))
+        # Last external (Settings) font values seen, so a Settings change
+        # can be adopted without overriding a Ctrl+wheel zoom in the chat.
+        try:
+            self._font_size_seen = float(
+                self._settings_provider().get("font_size", 17) or 17)
+        except (TypeError, ValueError):
+            self._font_size_seen = 17.0
+        _provider_settings = self._settings_provider()
+        self._font_families_seen = (
+            str(_provider_settings.get("translation_font_arabic", "") or ""),
+            str(_provider_settings.get("translation_font_latin", "") or ""),
+            str(_provider_settings.get("translation_font", "") or ""),
+        )
         self._speech_worker: SpeechWorker | None = None
         self._speech_prefetch_worker: SpeechWorker | None = None
         self._speech_prefetch_workers: list[SpeechWorker] = []
@@ -226,6 +251,10 @@ class ChatPanel(QWidget):
         self._speech_text = ""
         self._speech_active = False
         self._speech_paused = False
+        # Next word to read when Read aloud is pressed after Stop: the
+        # transcript position just after the word that was being spoken.
+        self._speech_resume_position: int | None = None
+        self._speech_resume_message_start: int | None = None
         self._speech_rate = self._configured_speech_rate(
             self._settings_provider())
         # Translucent yellow wash (like a highlighter / Photoshop multiply
@@ -473,7 +502,23 @@ class ChatPanel(QWidget):
             self._messages.append(message)
             self._routed_message_indexes.add(len(self._messages) - 1)
 
+    def _track_routed_source_message(self, source: str) -> None:
+        """Keep a routed source in model context without displaying it.
+
+        A routed translation is a document in the chat window, not a
+        question: showing the source as a "You" entry made a full-page
+        translation look like the user had asked about the whole page
+        and the model had answered. Explanations still use real user
+        entries via ``_send_question``.
+        """
+        if not source.strip():
+            return
+        self._messages.append({"role": "user", "content": source})
+        self._routed_message_indexes.add(len(self._messages) - 1)
+
     def show_translation_pending(self, source_text: str = "") -> None:
+        self._routed_partial_timer.stop()
+        self._routed_partial_text = ""
         self._cancel_routed_speech_prefetch()
         self._forget_routed_translations()
         self._routed_speech_text = ""
@@ -482,11 +527,47 @@ class ChatPanel(QWidget):
         self._stop_speech()
         source = source_text.strip()
         if source:
-            self._append_routed(
-                ("user", source), {"role": "user", "content": source})
+            self._track_routed_source_message(source)
         self._append_routed(("translation-pending", "Translating…"))
         self._translation_entry_index = len(self._entries) - 1
         self._render()
+
+    def show_translation_partial(self, text: str) -> None:
+        """Show streamed markdown raw, mirroring the popup's first pass.
+
+        The pending routed entry becomes a ``translation-streaming`` entry
+        whose text is escaped in ``_render`` so the ``###``/``**``/fence
+        markers stay visible; ``show_translation`` then replaces it with
+        the finished render. Renders are coalesced on a short timer.
+        """
+        if not text:
+            return
+        index = self._translation_entry_index
+        if (
+            index is None
+            or not (0 <= index < len(self._entries))
+            or self._entries[index][0] not in {
+                "translation-pending", "translation-streaming",
+            }
+        ):
+            # No placeholder yet (e.g. a reused popup on the next page):
+            # start a fresh routed entry the final translation replaces.
+            self._forget_routed_translations()
+            self._append_routed(("translation-streaming", text))
+            self._translation_entry_index = len(self._entries) - 1
+        else:
+            self._entries[index] = ("translation-streaming", text)
+        self._routed_partial_text = text
+        self._routed_partial_timer.start()
+
+    def _flush_routed_translation_partial(self) -> None:
+        index = self._translation_entry_index
+        if (
+            index is not None
+            and 0 <= index < len(self._entries)
+            and self._entries[index][0] == "translation-streaming"
+        ):
+            self._render()
 
     def show_translation(
         self, source_text: str, translated_text: str, badge: str = "",
@@ -494,6 +575,8 @@ class ChatPanel(QWidget):
         translated = translated_text.strip()
         if not translated:
             return
+        self._routed_partial_timer.stop()
+        self._routed_partial_text = ""
         self.set_translation_context(translated)
         # The model badge stays out of the chat transcript entirely (the
         # main window already shows model/usage in its readout).
@@ -507,14 +590,19 @@ class ChatPanel(QWidget):
             self._forget_routed_translations()
             source = source_text.strip()
             if source:
-                self._append_routed(
-                    ("user", source), {"role": "user", "content": source})
+                self._track_routed_source_message(source)
             self._append_routed(("translation", content))
         self._translation_entry_index = None
         self._messages.append({"role": "assistant", "content": translated})
         self._routed_message_indexes.add(len(self._messages) - 1)
         self._render()
         self._capture_routed_translation_span()
+        # _render follows the tail (for streaming); a finished translation
+        # instead lands on its first line so the reader starts there,
+        # not at the last lines the streamed preview scrolled to.
+        if self._routed_speech_document_start is not None:
+            self._scroll_transcript_position_to_top(
+                self._routed_speech_document_start)
         self._schedule_routed_speech_prefetch()
         self._update_explain_button_state()
 
@@ -739,6 +827,31 @@ class ChatPanel(QWidget):
             token_end = found + len(token)
         return first, token_end, token_end
 
+    def _center_cursor_in_transcript(self, cursor: QTextCursor) -> None:
+        """Scroll so the cursor sits at the viewport's vertical center.
+
+        During a read the spoken word stays in the middle of the chat
+        window and the text flows past it; near the start/end of the
+        document the scrollbar range clamps and the word sits as close
+        to the center as the content allows.
+        """
+        viewport = self.transcript.viewport()
+        target = self.transcript.cursorRect(cursor)
+        offset = viewport.rect().center().y() - target.center().y()
+        if offset:
+            scrollbar = self.transcript.verticalScrollBar()
+            scrollbar.setValue(scrollbar.value() - offset)
+
+    def _scroll_transcript_position_to_top(self, position: int) -> None:
+        """Place a document position at the top of the transcript viewport."""
+        document = self.transcript.document()
+        cursor = QTextCursor(document)
+        cursor.setPosition(
+            max(0, min(position, document.characterCount() - 1)))
+        rect = self.transcript.cursorRect(cursor)
+        scrollbar = self.transcript.verticalScrollBar()
+        scrollbar.setValue(scrollbar.value() + rect.y())
+
     def highlight_routed_speech_range(
             self, start: int, end: int, word: str = "") -> None:
         """Mirror the popup's spoken-word highlight onto the translation."""
@@ -777,11 +890,7 @@ class ChatPanel(QWidget):
             selections.append(selection)
         self.transcript.setExtraSelections(selections)
         if selections:
-            target_rect = self.transcript.cursorRect(selections[0].cursor)
-            if not self.transcript.viewport().rect().contains(
-                    target_rect.center()):
-                self.transcript.setTextCursor(selections[0].cursor)
-                self.transcript.ensureCursorVisible()
+            self._center_cursor_in_transcript(selections[0].cursor)
 
     def clear_routed_speech_highlight(self) -> None:
         if self._speech_active:
@@ -792,6 +901,8 @@ class ChatPanel(QWidget):
         self.transcript.setExtraSelections([])
 
     def show_translation_failed(self, error: str) -> None:
+        self._routed_partial_timer.stop()
+        self._routed_partial_text = ""
         index = self._translation_entry_index
         self._translation_entry_index = None
         if index is not None and 0 <= index < len(self._entries):
@@ -1203,6 +1314,127 @@ class ChatPanel(QWidget):
         self.transcript.document().setDefaultFont(font)
         self.input.setFont(font)
 
+    @staticmethod
+    def _safe_font_family(base_font, family: str) -> str | None:
+        if not isinstance(family, str) or not family:
+            return None
+        from PySide6.QtGui import QFont
+        selected_font = QFont(base_font)
+        selected_font.setFamily(family)
+        natural_spacing = QFontMetricsF(base_font).lineSpacing()
+        selected_spacing = QFontMetricsF(selected_font).lineSpacing()
+        if natural_spacing > 0 and selected_spacing > natural_spacing * 2:
+            log.warning(
+                "Using the application font instead of translation font %r "
+                "because its line spacing is unusually large (%.1f px vs "
+                "%.1f px).",
+                family, selected_spacing, natural_spacing,
+            )
+            return None
+        return family
+
+    def _apply_script_font_families(self, document) -> None:
+        """Paint Arabic runs in the Arabic font and Latin runs in the Latin
+        font from Settings, mirroring the translation popup."""
+        settings = self._settings_provider()
+        arabic_font = settings.get("translation_font_arabic", "")
+        latin_font = settings.get("translation_font_latin", "")
+        legacy_font = settings.get("translation_font", "")
+        if not arabic_font and not latin_font and legacy_font:
+            arabic_font = latin_font = legacy_font
+        base_font = document.defaultFont()
+        arabic_font = self._safe_font_family(base_font, arabic_font)
+        latin_font = self._safe_font_family(base_font, latin_font)
+        if not arabic_font and not latin_font:
+            return
+        families = {"arabic": arabic_font, "latin": latin_font}
+        block = document.begin()
+        while block.isValid():
+            text = block.text()
+            run_kind = None
+            qt_position = block.position()
+            run_qt_start = qt_position
+            for character in text:
+                codepoint = ord(character)
+                if (
+                    0x0600 <= codepoint <= 0x06FF
+                    or 0x0750 <= codepoint <= 0x077F
+                    or 0x0870 <= codepoint <= 0x089F
+                    or 0x08A0 <= codepoint <= 0x08FF
+                    or 0xFB50 <= codepoint <= 0xFDFF
+                    or 0xFE70 <= codepoint <= 0xFEFF
+                    or 0x1EE00 <= codepoint <= 0x1EEFF
+                ):
+                    kind = "arabic"
+                elif (
+                    character.isalpha()
+                    and unicodedata.name(character, "").startswith("LATIN ")
+                ):
+                    kind = "latin"
+                else:
+                    kind = None
+                width = 2 if codepoint > 0xFFFF else 1
+                if kind != run_kind:
+                    family = families.get(run_kind)
+                    if family and run_qt_start < qt_position:
+                        cursor = QTextCursor(document)
+                        cursor.setPosition(run_qt_start)
+                        cursor.setPosition(
+                            qt_position, QTextCursor.MoveMode.KeepAnchor)
+                        char_format = QTextCharFormat()
+                        char_format.setFontFamilies([family])
+                        cursor.mergeCharFormat(char_format)
+                    run_kind = kind
+                    run_qt_start = qt_position
+                qt_position += width
+            family = families.get(run_kind)
+            if family and run_qt_start < qt_position:
+                cursor = QTextCursor(document)
+                cursor.setPosition(run_qt_start)
+                cursor.setPosition(
+                    qt_position, QTextCursor.MoveMode.KeepAnchor)
+                char_format = QTextCharFormat()
+                char_format.setFontFamilies([family])
+                cursor.mergeCharFormat(char_format)
+            block = block.next()
+
+    def refresh_font_settings(self, settings: dict | None = None) -> bool:
+        """Adopt Font Size / Arabic / Latin font changes from Settings.
+
+        A chat-local Ctrl+wheel zoom (``chat_font_size``) is preserved:
+        only a change to the shared ``font_size`` setting since it was
+        last seen is adopted as the new chat size.
+        """
+        if settings is None:
+            settings = self._settings_provider()
+        changed = False
+        try:
+            font_size = float(settings.get("font_size", 17) or 17)
+        except (TypeError, ValueError):
+            font_size = self._font_size_seen
+        if font_size != self._font_size_seen:
+            self._font_size_seen = font_size
+            adopted = min(30.0, max(8.0, font_size))
+            if adopted != self._chat_font_size:
+                self._chat_font_size = adopted
+                changed = True
+        families = (
+            str(settings.get("translation_font_arabic", "") or ""),
+            str(settings.get("translation_font_latin", "") or ""),
+            str(settings.get("translation_font", "") or ""),
+        )
+        families_changed = families != self._font_families_seen
+        if families_changed:
+            self._font_families_seen = families
+        if changed:
+            self._apply_chat_font_size()
+            if self._theme_colors:
+                self.apply_theme(dict(self._theme_colors))
+        if families_changed:
+            # Paints in place, preserving scroll (unlike a full re-render).
+            self._apply_script_font_families(self.transcript.document())
+        return changed or families_changed
+
     def send_message(self) -> None:
         question = self.input.toPlainText().strip()
         if not question:
@@ -1316,6 +1548,60 @@ class ChatPanel(QWidget):
         self._routed_speech_document_start = None
         self._routed_excluded_ranges = []
 
+    def _math_text_color(self) -> QColor:
+        themed = (self._theme_colors or {}).get("text")
+        if themed:
+            return QColor(str(themed))
+        return self.transcript.palette().text().color()
+
+    def _insert_math_images(self, segments) -> None:
+        """Replace math placeholder tokens with typeset formula images.
+
+        Mirrors ``TranslatePopup._insert_math_images`` (same renderer and
+        alt-text property) but painted in the chat theme's text color.
+        """
+        document = self.transcript.document()
+        widget_font = self.transcript.font()
+        font_px = widget_font.pixelSize()
+        if font_px <= 0:
+            font_px = widget_font.pointSizeF() * 96.0 / 72.0
+        metrics = QFontMetricsF(widget_font)
+        center_offset = (metrics.ascent() - metrics.descent()) / 2.0
+        color = self._math_text_color()
+        for index, segment in enumerate(segments):
+            image, width, height = render_math_image(
+                segment.latex,
+                display=segment.display,
+                font_px=font_px,
+                color=color,
+                center_offset=None if segment.display else center_offset,
+            )
+            name = f"capio-chat-math-{index}"
+            document.addResource(
+                QTextDocument.ResourceType.ImageResource, QUrl(name), image)
+            cursor = document.find(segment.placeholder)
+            if cursor.isNull():
+                continue
+            image_format = QTextImageFormat()
+            image_format.setName(name)
+            image_format.setWidth(width)
+            image_format.setHeight(height)
+            image_format.setProperty(
+                QTextFormat.Property.UserProperty, segment.alt)
+            if not segment.display:
+                image_format.setVerticalAlignment(
+                    QTextCharFormat.VerticalAlignment.AlignMiddle)
+            cursor.removeSelectedText()
+            cursor.insertImage(image_format)
+            if segment.display:
+                block = cursor.block()
+                block_format = block.blockFormat()
+                block_format.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                block_format.setLayoutDirection(
+                    Qt.LayoutDirection.LeftToRight)
+                block_cursor = QTextCursor(block)
+                block_cursor.setBlockFormat(block_format)
+
     def _apply_code_block_style(self) -> None:
         """Style fenced code blocks like the popup does.
 
@@ -1371,6 +1657,10 @@ class ChatPanel(QWidget):
             block = next_block
 
     def _render(self) -> None:
+        # Every render rebuilds the document, so a resume position captured
+        # before it would point into unrelated text.
+        self._speech_resume_position = None
+        self._speech_resume_message_start = None
         settings = self._settings_provider()
         target_language = str(settings.get("target_language", "ar"))
         response_language = str(
@@ -1400,6 +1690,7 @@ class ChatPanel(QWidget):
         self.input.document().setDefaultTextOption(input_option)
 
         blocks = []
+        math_segments = []
         entries = list(self._entries)
         if self._streaming_active:
             entries.append(("assistant", self._streaming_response))
@@ -1411,19 +1702,40 @@ class ChatPanel(QWidget):
                 )
                 blocks.append(f"**You**\n\n{content}")
             elif role == "assistant":
-                blocks.append(f"**Chat**\n\n{text}")
+                prepared, segments = prepare_math_markdown(text)
+                math_segments.extend(segments)
+                blocks.append(f"**Chat**\n\n{prepared}")
+            elif role == "translation-streaming":
+                # First pass of a routed translation: the raw streamed
+                # markdown, escaped so every marker stays visible until
+                # the finished translation replaces it with the render.
+                escaped = "\n".join(
+                    re.sub(r"([\\`*_{}\[\]()#+.!|~<>-])", r"\\\1", line)
+                    for line in text.splitlines() or [""]
+                )
+                blocks.append(escaped)
             elif role in ("translation", "translation-pending"):
                 # No heading or model badge: the routed translation is shown
                 # bare, set off from neighbouring entries only by the
                 # separator. Speech/message segmentation splits on those
                 # separators (see _document_segments).
-                blocks.append(f"_{text}_" if role == "translation-pending" else text)
+                if role == "translation-pending":
+                    blocks.append(f"_{text}_")
+                else:
+                    prepared, segments = prepare_math_markdown(text)
+                    math_segments.extend(segments)
+                    blocks.append(prepared)
             elif role == "incomplete":
-                blocks.append(f"**Chat (incomplete)**\n\n{text}")
+                prepared, segments = prepare_math_markdown(text)
+                math_segments.extend(segments)
+                blocks.append(f"**Chat (incomplete)**\n\n{prepared}")
             else:
                 blocks.append(f"**Error**\n\n{text}")
         self.transcript.setMarkdown("\n\n---\n\n".join(blocks))
         self._apply_code_block_style()
+        self._apply_script_font_families(self.transcript.document())
+        if math_segments:
+            self._insert_math_images(math_segments)
         self._rendered_streaming_response = (
             self._streaming_response if self._worker is not None else "")
         self.transcript.verticalScrollBar().setValue(
@@ -1602,7 +1914,11 @@ class ChatPanel(QWidget):
         while not iterator.atEnd():
             fragment = iterator.fragment()
             fragment_text = fragment.text()
-            if fragment.charFormat().fontFixedPitch():
+            if fragment_text == "\ufffc" or fragment.charFormat().isImageFormat():
+                # Typeset math image: one document character, kept as a
+                # same-length space so speech offsets stay aligned.
+                parts.append(" " * len(fragment_text))
+            elif fragment.charFormat().fontFixedPitch():
                 if fragment_text:
                     excluded.append((offset, offset + len(fragment_text)))
                 parts.append(" " * len(fragment_text))
@@ -1753,11 +2069,23 @@ class ChatPanel(QWidget):
         ):
             # Clicking a word inside the message that is already being read:
             # jump straight into the measured audio if that word was spoken.
+            # The comparison offset must be the clicked word's position in
+            # the *active* speech text; `start` here is 0 by construction
+            # (the new speech text begins at the clicked word), which used
+            # to seek to the first boundary instead of the clicked word.
+            active_offset = -1
+            if (
+                self._speech_document_start is not None
+                and document_start >= self._speech_document_start
+            ):
+                active_offset = qt_to_python_position(
+                    self._speech_text,
+                    document_start - self._speech_document_start)
             for boundary in self._speech_boundaries.get(
                 self._speech_index, []
             ):
                 start_tick, _duration, source_start, source_end = boundary
-                if source_start <= start < source_end:
+                if source_start <= active_offset < source_end:
                     path = self._speech_paths.get(self._speech_index)
                     if path is not None:
                         if self._speech_started_callback is not None:
@@ -1778,6 +2106,8 @@ class ChatPanel(QWidget):
         self._speech_document_start = document_start
         self._speech_excluded_ranges = excluded_ranges
         self._speech_message_start = marker_position
+        self._speech_resume_position = None
+        self._speech_resume_message_start = None
         self._speech_index = 0
         self._speech_paths.clear()
         self._speech_boundaries.clear()
@@ -1854,6 +2184,25 @@ class ChatPanel(QWidget):
         worker.start()
 
     def _read_latest_chat_aloud(self) -> None:
+        if self._speech_active:
+            # The button is the resume control while paused; while playing
+            # it stays disabled, so a click here only resumes.
+            if self._speech_paused:
+                self._resume_speech()
+            return
+        resume_position = self._speech_resume_position
+        if resume_position is not None:
+            # Read aloud after Stop continues at the word after the one
+            # that was stopped on, not from the beginning of the message.
+            message = self._transcript_message_at_position(resume_position)
+            if (
+                message is not None
+                and message[1] == self._speech_resume_message_start
+            ):
+                self._start_speech_from_position(resume_position)
+                return
+            self._speech_resume_position = None
+            self._speech_resume_message_start = None
         blocks = self._transcript_blocks(self.transcript.document())
         for segment in reversed(self._document_segments(blocks)):
             if segment["role"] == "assistant" and segment["blocks"]:
@@ -2045,27 +2394,36 @@ class ChatPanel(QWidget):
             selections.append(selection)
         self.transcript.setExtraSelections(selections)
         if selections:
-            target_rect = self.transcript.cursorRect(selections[0].cursor)
-            if not self.transcript.viewport().rect().contains(
-                    target_rect.center()):
-                self.transcript.setTextCursor(selections[0].cursor)
-                self.transcript.ensureCursorVisible()
+            self._center_cursor_in_transcript(selections[0].cursor)
 
     def _sync_speech_controls(self) -> None:
-        has_assistant_reply = any(
-            role == "assistant" and text.strip()
+        # A routed translation (Chat Tr. mode) is a readable reply too: its
+        # entry role is "translation", not "assistant", and excluding it left
+        # Read aloud permanently disabled in that mode.
+        has_readable_reply = any(
+            role in {"assistant", "translation"} and text.strip()
             for role, text in self._entries
         )
         settings = self._settings_provider()
         engine = str(settings.get("speech_engine", "edge"))
         available = speech_available(
             engine, str(settings.get("gemini_key") or ""))
+        # While paused the button stays usable so a click resumes the read
+        # from the last spoken word instead of leaving it frozen.
         self.read_aloud_button.setEnabled(
-            has_assistant_reply and available and not self._speech_active)
+            has_readable_reply
+            and available
+            and (not self._speech_active or self._speech_paused))
         self.stop_speech_button.setEnabled(self._speech_active)
-        self.read_aloud_button.setToolTip(
-            "Read the latest chat response aloud"
-            if available else speech_missing_message(engine))
+        if not available:
+            tooltip = speech_missing_message(engine)
+        elif self._speech_active and self._speech_paused:
+            tooltip = "Resume reading aloud"
+        elif not self._speech_active and self._speech_resume_position is not None:
+            tooltip = "Resume reading aloud from the last word"
+        else:
+            tooltip = "Read the latest chat response aloud"
+        self.read_aloud_button.setToolTip(tooltip)
 
     def _pause_speech(self) -> None:
         if not self._speech_active or self._speech_paused:
@@ -2097,7 +2455,34 @@ class ChatPanel(QWidget):
                 self._finish_speech()
         self._sync_speech_controls()
 
+    def _capture_speech_resume_position(self) -> None:
+        """Remember the word after the one being spoken, for Read aloud."""
+        if (
+            not self._speech_active
+            or self._speech_document_start is None
+            or not self._speech_text
+        ):
+            return
+        current = self._current_speech_offset()
+        resume_offset = current
+        for _tick, _duration, source_start, _source_end in (
+            self._speech_boundaries.get(self._speech_index, [])
+        ):
+            if source_start > current:
+                resume_offset = source_start
+                break
+        if resume_offset >= len(self._speech_text):
+            self._speech_resume_position = None
+            self._speech_resume_message_start = None
+            return
+        self._speech_resume_position = (
+            self._speech_document_start
+            + python_to_qt_position(self._speech_text, resume_offset)
+        )
+        self._speech_resume_message_start = self._speech_message_start
+
     def _stop_speech(self) -> None:
+        self._capture_speech_resume_position()
         worker = self._speech_worker
         self._speech_active = False
         self._speech_paused = False
@@ -2120,6 +2505,8 @@ class ChatPanel(QWidget):
     def _finish_speech(self) -> None:
         self._speech_active = False
         self._speech_paused = False
+        self._speech_resume_position = None
+        self._speech_resume_message_start = None
         self._reset_speech_stream()
         self._speech_document_start = None
         self._speech_message_start = None

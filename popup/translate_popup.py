@@ -500,6 +500,9 @@ class TranslatePopup(QDialog):
     automaticPageReadingToggled = Signal(bool)
     translationReady = Signal()
     translationFailed = Signal(str)
+    # Accumulated streamed markdown, emitted with each worker partial so a
+    # Chat-routed translation can show the same raw preview first.
+    translationPartial = Signal(str)
     speechFinished = Signal(str)
     # Fires when this popup actually starts audible playback, so the main
     # window can stop any other voice (chat panel / another popup).
@@ -1162,6 +1165,7 @@ class TranslatePopup(QDialog):
             return
         self.spin.setText("Translating…")
         self._append_streamed_partial(partial_text)
+        self.translationPartial.emit(partial_text)
         self.result.show()
 
     def _append_streamed_partial(self, text: str) -> None:

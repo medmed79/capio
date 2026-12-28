@@ -5328,16 +5328,22 @@ class SettingsDialog(QDialog):
     def _on_typography_changed(self, *_args) -> None:
         parent = self.parent()
         popups = getattr(parent, "popups", None)
-        if not popups:
+        chat_panel = getattr(parent, "_chat_panel", None)
+        if not popups and chat_panel is None:
             return
         try:
             live = self.values()
         except (AttributeError, TypeError):
             return
-        for popup in list(popups):
+        for popup in list(popups or []):
             try:
                 if popup.isVisible():
                     popup.refresh_display(live)
+            except RuntimeError:
+                pass
+        if chat_panel is not None:
+            try:
+                chat_panel.refresh_font_settings(live)
             except RuntimeError:
                 pass
 
@@ -5365,6 +5371,12 @@ class SettingsDialog(QDialog):
                         popup.refresh_display(self._settings)
                 except RuntimeError:
                     pass
+        chat_panel = getattr(parent, "_chat_panel", None)
+        if chat_panel is not None:
+            try:
+                chat_panel.refresh_font_settings(self._settings)
+            except RuntimeError:
+                pass
         super().reject()
 
     def _update_model_image_badge(self) -> None:

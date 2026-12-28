@@ -3168,6 +3168,10 @@ class MainWindow(QMainWindow):
             self._toggle_chat_window(True)
             if self._chat_panel is not None:
                 self._chat_panel.show_translation_pending(text or "")
+            popup.translationPartial.connect(
+                lambda partial_text, source_popup=popup:
+                    self._mirror_translation_partial_to_chat(
+                        source_popup, partial_text))
             popup.translationReady.connect(
                 lambda source_popup=popup:
                     self._mirror_translation_to_chat(source_popup))
@@ -3671,6 +3675,12 @@ class MainWindow(QMainWindow):
         else:
             self._flash_info("Translations will appear in the popup window")
 
+    def _mirror_translation_partial_to_chat(self, popup, text: str) -> None:
+        if getattr(self, "_chat_translation_popup", None) is not popup:
+            return
+        if self._chat_panel is not None:
+            self._chat_panel.show_translation_partial(text)
+
     def _mirror_translation_to_chat(self, popup) -> None:
         if getattr(self, "_chat_translation_popup", None) is not popup:
             return
@@ -3947,6 +3957,8 @@ class MainWindow(QMainWindow):
                         or cur.get("explain_mode") != old.get("explain_mode")
                         or cur.get("explain_instructions")
                         != old.get("explain_instructions")):
+                    if self._chat_panel is not None:
+                        self._chat_panel.refresh_font_settings()
                     for popup in self.popups:
                         if popup.isVisible():
                             popup.refresh_display(cur)

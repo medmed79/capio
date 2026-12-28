@@ -633,11 +633,23 @@ def normalize_latex_output(text: str, *, preserve_math: bool = False) -> str:
     text = _MUSIC_FENCE.sub(normalize_music_fence, text)
 
     environment = re.compile(
-        r"\\begin\{\s*(array|tabular|matrix|pmatrix|bmatrix|cases|aligned|align|"
-        r"equation|gather)\s*\}(?:\s*\{[^{}]*\})?(.*?)"
+        r"\\begin\{\s*(array|tabular|matrix|pmatrix|bmatrix|Bmatrix|vmatrix|"
+        r"Vmatrix|smallmatrix|cases|dcases|aligned|alignedat|align|gathered|"
+        r"equation|gather|multline|split)\s*\}(?:\s*\{[^{}]*\})?(.*?)"
         r"\\end\{\s*\1\s*\}",
         re.IGNORECASE | re.DOTALL,
     )
+    # Content spans already inside math delimiters: an environment there
+    # must stay verbatim inside them. Wrapping only the environment in
+    # fresh $$...$$ (the old behaviour) broke the outer delimiters when
+    # something like ``\delta^*(x)=`` preceded \begin{cases} inside one
+    # display block, and the cases body was then linearized to plain
+    # "begincases ... endcases" text outside every math segment.
+    _math_spans: list[tuple[int, int]] = []
+    for _m in re.finditer(r"(?<!\\)(\$+)(.+?)(?<!\\)\1", text, re.DOTALL):
+        _math_spans.append((_m.start(2), _m.end(2)))
+    for _m in re.finditer(r"\\\(.+?\\\)|\\\[.+?\\\]", text, re.DOTALL):
+        _math_spans.append((_m.start() + 2, _m.end() - 2))
 
     def render_environment(match: re.Match[str]) -> str:
         body = match.group(2)
@@ -664,9 +676,10 @@ def normalize_latex_output(text: str, *, preserve_math: bool = False) -> str:
         if musical:
             return f"\n```music\n{result}\n```\n"
         if preserve_math:
-            before = text[max(0, match.start() - 2):match.start()]
-            after = text[match.end():match.end() + 2]
-            if before.endswith("$$") and after.startswith("$$"):
+            if any(
+                start <= match.start() and match.end() <= end
+                for start, end in _math_spans
+            ):
                 return match.group(0)
             return f"\n\n$${match.group(0)}$$\n\n"
         return result
@@ -780,15 +793,24 @@ def _prepare_translation(text: str) -> str:
     Final display text preserves math LaTeX for typesetting (the popup
     renders it; streaming previews still use the linearized partial form).
     """
+    from .music_notation import tokenize_music_body
+
     text = normalize_latex_output(
         text, preserve_math=True).translate(_WESTERN_DIGITS)
-    # Examples are visual landmarks, not reading matter: collapse every
-    # fenced music block to a single quiet marker line. The full notation
-    # stays out of the display (it was dozens of code lines the models
-    # cannot even read as notes), the fence keeps it silent in speech,
-    # and the marker shows where an example sits in the page structure.
-    text = _MUSIC_FENCE.sub(
-        lambda match: match.group(1) + "♪ ♪ ♪\n" + match.group(3), text)
+
+    # Examples are visual landmarks, not reading matter: reduce every fenced
+    # music block to one compact line. Readable notation becomes a canonical
+    # CAPIO-MUSIC token that chat and popup engrave as a small staff; anything
+    # the parser cannot read falls back to a quiet marker. The fence stays in
+    # place so speech and highlight skip the example wholly.
+    def collapse_music_block(match: re.Match[str]) -> str:
+        body = match.group(2)
+        token = tokenize_music_body(body)
+        line = token if token else "♪ ♪ ♪"
+        return match.group(1) + line + "\n" + match.group(3)
+
+    text = _MUSIC_FENCE.sub(collapse_music_block, text)
+    text = _normalize_example_layout(text)
     parts = re.split(
         r"(```.*?```)",
         text,
@@ -798,6 +820,86 @@ def _prepare_translation(text: str) -> str:
         part if index % 2 else _remove_nonheading_bold(part)
         for index, part in enumerate(parts)
     )
+
+
+_EXAMPLE_NUMBER_LINE = re.compile(r"^(\d+)([.)])$")
+
+
+def _normalize_example_layout(text: str) -> str:
+    """Keep numbered music examples flush left instead of nested lists.
+
+    Models often print examples as ``19. \\begin{music}...`` on consecutive
+    lines. After fencing, Markdown sees ``19.``, ``20.``… as ordered-list
+    markers around the code fences and indents each one further (a
+    staircase). Detach the number from the fence, escape its period or
+    parenthesis so it is plain text, strip leading indentation, and give
+    each example its own blank-line-separated paragraph.
+    """
+    lines = text.split("\n")
+    detached: list[str] = []
+    for line in lines:
+        stripped = line.lstrip(" \t")
+        fence_index = stripped.lower().find("```music")
+        if fence_index > 0:
+            prefix = stripped[:fence_index].strip()
+            if prefix:
+                detached.append(prefix)
+                detached.append(stripped[fence_index:])
+                continue
+        detached.append(stripped if fence_index == 0 else line)
+
+    normalized: list[str] = []
+    in_music = False
+    for index, line in enumerate(detached):
+        stripped = line.strip()
+        lower = stripped.lower()
+        if not in_music and lower.startswith("```music"):
+            while normalized and not normalized[-1].strip():
+                normalized.pop()
+            if normalized:
+                normalized.append("")
+            normalized.append(stripped)
+            in_music = True
+            continue
+        if in_music:
+            if stripped.startswith("```"):
+                normalized.append("```")
+                in_music = False
+                # Leave one blank line between the example and what follows.
+                lookahead = index + 1
+                while (
+                    lookahead < len(detached)
+                    and not detached[lookahead].strip()
+                ):
+                    lookahead += 1
+                if lookahead < len(detached):
+                    normalized.append("")
+            else:
+                normalized.append(stripped)
+            continue
+        number = _EXAMPLE_NUMBER_LINE.match(stripped)
+        if number:
+            lookahead = index + 1
+            while (
+                lookahead < len(detached)
+                and not detached[lookahead].strip()
+            ):
+                lookahead += 1
+            if (
+                lookahead < len(detached)
+                and detached[lookahead].strip().lower().startswith(
+                    "```music")
+            ):
+                while normalized and not normalized[-1].strip():
+                    normalized.pop()
+                if normalized:
+                    normalized.append("")
+                normalized.append(
+                    f"{number.group(1)}\\{number.group(2)}")
+                normalized.append("")
+                continue
+        normalized.append(line)
+    return "\n".join(normalized)
 
 
 def _remove_nonheading_bold(text: str) -> str:
