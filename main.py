@@ -81,11 +81,12 @@ from config.app_log import log_path, setup_logging  # noqa: E402  (needs sys.pat
 
 _fault_log_file = None
 from PySide6.QtCore import (
-    QByteArray, QElapsedTimer, QEvent, QObject, QRect, QTimer, QUrl,
+    QByteArray, QElapsedTimer, QEvent, QObject, QRect, QSize, QTimer, QUrl,
     Qt, Signal,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QDesktopServices, QKeySequence, QPainter, QPalette, QPen,
+    QAction, QColor, QDesktopServices, QFont, QFontMetricsF, QIcon,
+    QKeySequence, QMouseEvent, QPainter, QPalette, QPen, QPixmap,
 )
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
@@ -550,6 +551,64 @@ MAIN_W, MAIN_H = 1803, 1044
 
 from ui.settings_dialog import SettingsDialog  # noqa: F401  (re-exported)
 from ui.context_menu import style_context_menu
+
+
+class _TabCloseDot(QWidget):
+    """Tab close button painted as a small filled circle.
+
+    Painting the dot centered in whatever geometry the tab bar assigns
+    keeps it a full circle at the tab's vertical center; an icon inside a
+    QPushButton could be clipped into a semicircle when the tab bar
+    stretched the button beyond the tab height.
+    """
+
+    clicked = Signal()
+
+    def __init__(self, color: QColor, parent=None):
+        super().__init__(parent)
+        self._dot_color = QColor(color)
+        self._hovered = False
+        self.setMinimumSize(32, 20)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Close tab")
+
+    def set_dot_color(self, color: QColor) -> None:
+        self._dot_color = QColor(color)
+        self.update()
+
+    def sizeHint(self):
+        return QSize(32, 20)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._dot_color)
+        radius = 5.0 if self._hovered else 4.0
+        center = self.rect().center()
+        painter.drawEllipse(center, radius, radius)
+        painter.end()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class _CtrlWheelThumbsFilter(QObject):
@@ -1078,6 +1137,7 @@ class MainWindow(QMainWindow):
         self.tabs.tabBar().tabMoved.connect(lambda _s, _t: self._save_session_soon())
         self.tabs.tabBar().setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tabs.tabBar().customContextMenuRequested.connect(self._tab_menu)
+        self._apply_uniform_tab_width()
 
         central = QWidget()
         central.setAcceptDrops(True)
@@ -1189,6 +1249,8 @@ class MainWindow(QMainWindow):
         self._apply_theme_to_books(theme)
         self._apply_chat_theme()
         self._apply_model_readout_theme()
+        self._refresh_tab_close_dots(theme)
+        self._apply_uniform_tab_width()
 
     def _has_doc(self) -> bool:
         book = self.current_book()
@@ -1741,6 +1803,80 @@ class MainWindow(QMainWindow):
                 return i
         return -1
 
+    def _tab_accent_color(self, theme: str | None = None) -> QColor:
+        colors = theme_colors(
+            theme or self.settings.get("theme", "Dark Slate"),
+            self.settings.get("color_scheme", "system"),
+        )
+        return QColor(colors["accent"])
+
+    def _install_tab_close_dot(self, index: int) -> None:
+        bar = self.tabs.tabBar()
+        existing = bar.tabButton(index, bar.ButtonPosition.RightSide)
+        if existing is not None and existing.property("capioTabCloseDot"):
+            if hasattr(existing, "set_dot_color"):
+                existing.set_dot_color(self._tab_accent_color())
+            return
+        button = _TabCloseDot(self._tab_accent_color())
+        button.setProperty("capioTabCloseDot", True)
+        button.clicked.connect(
+            lambda b=button: self._close_tab_from_dot(b))
+        bar.setTabButton(index, bar.ButtonPosition.RightSide, button)
+
+    def _close_tab_from_dot(self, button: QWidget) -> None:
+        bar = self.tabs.tabBar()
+        for index in range(self.tabs.count()):
+            if bar.tabButton(index, bar.ButtonPosition.RightSide) is button:
+                self._close_tab(index)
+                return
+
+    def _refresh_tab_close_dots(self, theme: str | None = None) -> None:
+        bar = self.tabs.tabBar()
+        color = self._tab_accent_color(theme)
+        for index in range(self.tabs.count()):
+            button = bar.tabButton(index, bar.ButtonPosition.RightSide)
+            if (
+                button is not None
+                and button.property("capioTabCloseDot")
+                and hasattr(button, "set_dot_color")
+            ):
+                button.set_dot_color(color)
+
+    def _uniform_tab_width_value(self) -> int:
+        """One eighth shorter than the widest tab's natural width.
+
+        Natural widths are measured with our own width rule temporarily
+        removed (restored in the same call), so repeated calls cannot
+        compound the reduction.
+        """
+        if self.tabs.count() == 0:
+            return 120
+        current = self.tabs.styleSheet()
+        had_rule = "QTabBar::tab" in current
+        if had_rule:
+            self.tabs.setStyleSheet("")
+        try:
+            widths = [
+                self.tabs.tabBar().tabSizeHint(index).width()
+                for index in range(self.tabs.count())
+            ]
+        finally:
+            if had_rule:
+                self.tabs.setStyleSheet(current)
+        return max(120, int(max(widths, default=120) * 7 / 8))
+
+    def _apply_uniform_tab_width(self) -> None:
+        width = self._uniform_tab_width_value()
+        rule = f"QTabBar::tab {{ width: {width}px; }}"
+        current = self.tabs.styleSheet()
+        if "QTabWidget::pane" in current:
+            base = current.split("QTabBar::tab")[0].rstrip()
+            new_style = f"{base} {rule}" if base else rule
+        else:
+            new_style = rule
+        if current != new_style:
+            self.tabs.setStyleSheet(new_style)
+
     def _apply_pin_title(self, book: BookView) -> None:
         idx = self._book_tab_index(book)
         if idx >= 0:
@@ -1750,6 +1886,8 @@ class MainWindow(QMainWindow):
             title += book.title
             self.tabs.setTabText(idx, title)
             self.tabs.setTabToolTip(idx, book.path)
+            self._install_tab_close_dot(idx)
+            self._apply_uniform_tab_width()
 
     def _close_tab(self, index: int) -> None:
         w = self.tabs.widget(index)
@@ -1768,6 +1906,7 @@ class MainWindow(QMainWindow):
         self._remember_book_page(book)
         book.close_doc()
         self.tabs.removeTab(index)
+        self._apply_uniform_tab_width()
         book.deleteLater()
         self._release_document_memory()
         self._update_empty()
@@ -3407,6 +3546,7 @@ class MainWindow(QMainWindow):
             pane_style = (
                 "QTabWidget::pane { "
                 f"background-color: {tab_canvas}; border: none; }}"
+                f"QTabBar::tab {{ width: {self._uniform_tab_width_value()}px; }}"
             )
             if tabs.styleSheet() != pane_style:
                 tabs.setStyleSheet(pane_style)
@@ -3435,6 +3575,7 @@ class MainWindow(QMainWindow):
             if tab_style != getattr(self, "_preview_tab_stylesheet", None):
                 tab_bar.setStyleSheet(tab_style)
                 self._preview_tab_stylesheet = tab_style
+            self._refresh_tab_close_dots(theme)
 
         welcome = getattr(self, "welcome", None)
         if welcome is not None:
