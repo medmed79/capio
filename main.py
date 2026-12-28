@@ -574,7 +574,10 @@ class _TabCloseDot(QWidget):
         self.setToolTip("Close tab")
 
     def set_dot_color(self, color: QColor) -> None:
-        self._dot_color = QColor(color)
+        color = QColor(color)
+        if color == self._dot_color:
+            return
+        self._dot_color = color
         self.update()
 
     def sizeHint(self):
@@ -1776,6 +1779,7 @@ class MainWindow(QMainWindow):
         idx = self.tabs.addTab(book, book.title)
         self.tabs.setTabToolTip(idx, path)
         self._apply_pin_title(book)
+        self._apply_uniform_tab_width()
         book.set_thumbs_visible(self.thumbs_action.isChecked())
         if hasattr(book, "apply_theme"):
             try:
@@ -1814,8 +1818,6 @@ class MainWindow(QMainWindow):
         bar = self.tabs.tabBar()
         existing = bar.tabButton(index, bar.ButtonPosition.RightSide)
         if existing is not None and existing.property("capioTabCloseDot"):
-            if hasattr(existing, "set_dot_color"):
-                existing.set_dot_color(self._tab_accent_color())
             return
         button = _TabCloseDot(self._tab_accent_color())
         button.setProperty("capioTabCloseDot", True)
@@ -1879,15 +1881,26 @@ class MainWindow(QMainWindow):
 
     def _apply_pin_title(self, book: BookView) -> None:
         idx = self._book_tab_index(book)
-        if idx >= 0:
-            title = ("📌 " if getattr(book, "pinned", False) else "")
-            if book.is_modified:
-                title += "* "
-            title += book.title
-            self.tabs.setTabText(idx, title)
-            self.tabs.setTabToolTip(idx, book.path)
-            self._install_tab_close_dot(idx)
-            self._apply_uniform_tab_width()
+        if idx < 0:
+            return
+        title = ("📌 " if getattr(book, "pinned", False) else "")
+        if book.is_modified:
+            title += "* "
+        title += book.title
+        if self.tabs.tabText(idx) == title:
+            # Fast path on the scrolling/viewChanged hot loop: the title
+            # (and therefore the uniform width) did not change, so only
+            # ensure the close dot exists (e.g. after a pin-move reinsert)
+            # without touching any stylesheet.
+            button = self.tabs.tabBar().tabButton(
+                idx, self.tabs.tabBar().ButtonPosition.RightSide)
+            if button is None or not button.property("capioTabCloseDot"):
+                self._install_tab_close_dot(idx)
+            return
+        self.tabs.setTabText(idx, title)
+        self.tabs.setTabToolTip(idx, book.path)
+        self._install_tab_close_dot(idx)
+        self._apply_uniform_tab_width()
 
     def _close_tab(self, index: int) -> None:
         w = self.tabs.widget(index)
