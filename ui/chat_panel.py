@@ -12,6 +12,7 @@ from PySide6.QtGui import (
     QColor,
     QMouseEvent,
     QFontMetricsF,
+    QTextBlockFormat,
     QTextCharFormat,
     QTextCursor,
     QTextDocument,
@@ -40,7 +41,13 @@ from PySide6.QtWidgets import (
 )
 from ui.context_menu import style_context_menu
 
-from config.settings import configure_playback_volume
+from config.settings import (
+    DEFAULT_LINE_SPACING, DEFAULT_TRANSLATION_SIDE_MARGIN_PX,
+    DEFAULT_TRANSLATION_TOP_BOTTOM_MARGIN_PX, MAX_LINE_SPACING,
+    MAX_TRANSLATION_SIDE_MARGIN_PX, MAX_TRANSLATION_TOP_BOTTOM_MARGIN_PX,
+    MIN_LINE_SPACING, MIN_TRANSLATION_SIDE_MARGIN_PX,
+    MIN_TRANSLATION_TOP_BOTTOM_MARGIN_PX, configure_playback_volume,
+)
 from popup.chat_worker import ChatWorker
 from popup.audio_stream import AudioStreamServer
 from popup.math_render import prepare_math_markdown, render_math_image
@@ -226,6 +233,11 @@ class ChatPanel(QWidget):
             str(_provider_settings.get("translation_font_arabic", "") or ""),
             str(_provider_settings.get("translation_font_latin", "") or ""),
             str(_provider_settings.get("translation_font", "") or ""),
+        )
+        self._typography_seen = (
+            self._line_spacing(_provider_settings),
+            self._translation_side_margin(_provider_settings),
+            self._translation_top_bottom_margin(_provider_settings),
         )
         self._speech_worker: SpeechWorker | None = None
         self._speech_prefetch_worker: SpeechWorker | None = None
@@ -1064,7 +1076,7 @@ class ChatPanel(QWidget):
                 color: %(text)s;
                 border: 1px solid %(border)s;
                 border-radius: 8px;
-                padding: 10px;
+                padding: 0;
                 font-size: %(chat_font_size)spt;
                 background-color: %(surface)s;
                 selection-background-color: %(selection)s;
@@ -1315,6 +1327,102 @@ class ChatPanel(QWidget):
         self.input.setFont(font)
 
     @staticmethod
+    def _line_spacing(settings: dict) -> int:
+        try:
+            spacing = int(settings.get("line_spacing_px", DEFAULT_LINE_SPACING))
+        except (TypeError, ValueError):
+            return DEFAULT_LINE_SPACING
+        return max(MIN_LINE_SPACING, min(MAX_LINE_SPACING, spacing))
+
+    @staticmethod
+    def _translation_side_margin(settings: dict) -> int:
+        try:
+            margin = int(settings.get(
+                "translation_side_margin_px",
+                DEFAULT_TRANSLATION_SIDE_MARGIN_PX))
+        except (TypeError, ValueError):
+            margin = DEFAULT_TRANSLATION_SIDE_MARGIN_PX
+        return max(
+            MIN_TRANSLATION_SIDE_MARGIN_PX,
+            min(MAX_TRANSLATION_SIDE_MARGIN_PX, margin))
+
+    @staticmethod
+    def _translation_top_bottom_margin(settings: dict) -> int:
+        try:
+            margin = int(settings.get(
+                "translation_top_bottom_margin_px",
+                DEFAULT_TRANSLATION_TOP_BOTTOM_MARGIN_PX))
+        except (TypeError, ValueError):
+            margin = DEFAULT_TRANSLATION_TOP_BOTTOM_MARGIN_PX
+        return max(
+            MIN_TRANSLATION_TOP_BOTTOM_MARGIN_PX,
+            min(MAX_TRANSLATION_TOP_BOTTOM_MARGIN_PX, margin))
+
+    def _apply_line_spacing(self, settings: dict | None = None) -> None:
+        """Apply Settings line spacing and margins to the transcript.
+
+        Mirrors the popup: block line height from ``line_spacing_px`` plus
+        paragraph gaps, and root-frame margins from the side/top-bottom
+        margin settings (the transcript stylesheet padding is 0, so these
+        frame margins are the visible insets).
+        """
+        if settings is None:
+            settings = self._settings_provider()
+        spacing = self._line_spacing(settings)
+        side_margin = self._translation_side_margin(settings)
+        vertical_margin = self._translation_top_bottom_margin(settings)
+        document = self.transcript.document()
+        root_format = document.rootFrame().frameFormat()
+        root_format.setTopMargin(vertical_margin)
+        root_format.setBottomMargin(vertical_margin)
+        root_format.setLeftMargin(side_margin)
+        root_format.setRightMargin(side_margin)
+        document.rootFrame().setFrameFormat(root_format)
+        paragraph_gap = max(
+            1.0,
+            QFontMetricsF(self.transcript.font()).lineSpacing() + spacing,
+        )
+        previous_block_is_code = False
+        block = document.begin()
+        while block.isValid():
+            block_format = block.blockFormat()
+            next_block = block.next()
+            is_code = block_format.hasProperty(
+                QTextFormat.Property.BlockCodeFence)
+            next_is_code = (
+                next_block.isValid()
+                and next_block.blockFormat().hasProperty(
+                    QTextFormat.Property.BlockCodeFence)
+            )
+            current_list = block.textList()
+            next_list = next_block.textList() if next_block.isValid() else None
+            block_format.setTopMargin(
+                paragraph_gap if is_code and not previous_block_is_code else 0)
+            if is_code:
+                bottom_margin = paragraph_gap if not next_is_code else 0
+            else:
+                bottom_margin = (
+                    paragraph_gap
+                    if next_block.isValid()
+                    and not next_is_code
+                    and not (current_list is not None and next_list is not None)
+                    else 0
+                )
+            block_format.setBottomMargin(bottom_margin)
+            if spacing == 0 or is_code:
+                block_format.clearProperty(QTextFormat.Property.LineHeight)
+                block_format.clearProperty(QTextFormat.Property.LineHeightType)
+            else:
+                block_format.setLineHeight(
+                    float(spacing),
+                    int(QTextBlockFormat.LineHeightTypes.LineDistanceHeight.value),
+                )
+            cursor = QTextCursor(block)
+            cursor.setBlockFormat(block_format)
+            previous_block_is_code = is_code
+            block = next_block
+
+    @staticmethod
     def _safe_font_family(base_font, family: str) -> str | None:
         if not isinstance(family, str) or not family:
             return None
@@ -1333,10 +1441,38 @@ class ChatPanel(QWidget):
             return None
         return family
 
-    def _apply_script_font_families(self, document) -> None:
+    def _clear_script_font_families(self, document) -> None:
+        """Drop per-script font families, reverting runs to the base font."""
+        block = document.begin()
+        while block.isValid():
+            local_qt = 0
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                fragment_text = fragment.text()
+                width = len(fragment_text.encode("utf-16-le")) // 2
+                char_format = fragment.charFormat()
+                if char_format.hasProperty(QTextFormat.Property.FontFamilies):
+                    cleared = QTextCharFormat(char_format)
+                    cleared.clearProperty(QTextFormat.Property.FontFamilies)
+                    cursor = QTextCursor(document)
+                    cursor.setPosition(block.position() + local_qt)
+                    cursor.setPosition(
+                        block.position() + local_qt + width,
+                        QTextCursor.MoveMode.KeepAnchor)
+                    cursor.setCharFormat(cleared)
+                local_qt += width
+                iterator += 1
+            block = block.next()
+
+    def _apply_script_font_families(
+        self, document, settings: dict | None = None, *,
+        clear_missing: bool = False,
+    ) -> None:
         """Paint Arabic runs in the Arabic font and Latin runs in the Latin
         font from Settings, mirroring the translation popup."""
-        settings = self._settings_provider()
+        if settings is None:
+            settings = self._settings_provider()
         arabic_font = settings.get("translation_font_arabic", "")
         latin_font = settings.get("translation_font_latin", "")
         legacy_font = settings.get("translation_font", "")
@@ -1346,6 +1482,8 @@ class ChatPanel(QWidget):
         arabic_font = self._safe_font_family(base_font, arabic_font)
         latin_font = self._safe_font_family(base_font, latin_font)
         if not arabic_font and not latin_font:
+            if clear_missing:
+                self._clear_script_font_families(document)
             return
         families = {"arabic": arabic_font, "latin": latin_font}
         block = document.begin()
@@ -1426,14 +1564,27 @@ class ChatPanel(QWidget):
         families_changed = families != self._font_families_seen
         if families_changed:
             self._font_families_seen = families
+        typography = (
+            self._line_spacing(settings),
+            self._translation_side_margin(settings),
+            self._translation_top_bottom_margin(settings),
+        )
+        typography_changed = typography != self._typography_seen
+        if typography_changed:
+            self._typography_seen = typography
         if changed:
             self._apply_chat_font_size()
             if self._theme_colors:
                 self.apply_theme(dict(self._theme_colors))
+        if typography_changed:
+            self._apply_line_spacing(settings)
         if families_changed:
             # Paints in place, preserving scroll (unlike a full re-render).
-            self._apply_script_font_families(self.transcript.document())
-        return changed or families_changed
+            # The passed settings win over the provider so the Settings
+            # dialog's live preview (not yet saved) takes effect at once.
+            self._apply_script_font_families(
+                self.transcript.document(), settings, clear_missing=True)
+        return changed or families_changed or typography_changed
 
     def send_message(self) -> None:
         question = self.input.toPlainText().strip()
@@ -1733,6 +1884,7 @@ class ChatPanel(QWidget):
                 blocks.append(f"**Error**\n\n{text}")
         self.transcript.setMarkdown("\n\n---\n\n".join(blocks))
         self._apply_code_block_style()
+        self._apply_line_spacing()
         self._apply_script_font_families(self.transcript.document())
         if math_segments:
             self._insert_math_images(math_segments)
