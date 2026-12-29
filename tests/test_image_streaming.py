@@ -282,10 +282,10 @@ class TestImageStreamingFlow(unittest.TestCase):
         self.assertEqual(
             translate.call_args.kwargs["source_language"], "en")
         self.assertIn("يوضح المثال الموسيقي", result)
-        # Music examples collapse to a light visual marker, not their
-        # detailed notation (which TTS skips and readers rarely need).
-        self.assertIn("♪ ♪ ♪", result)
-        self.assertNotIn("G Clef", result)
+        # Unreadable music notation stays verbatim in its fence (shown as
+        # a code strip in chat/popup, skipped by TTS) instead of a marker.
+        self.assertIn("G Clef", result)
+        self.assertNotIn("♪ ♪ ♪", result)
         self.assertIn("```music", result)
         self.assertNotIn("\\", result)
         self.assertEqual(

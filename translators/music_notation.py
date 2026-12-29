@@ -46,6 +46,9 @@ class MusicExample:
     meter: str = ""
     key: int = 0
     measures: list[list[MusicNote]] = field(default_factory=list)
+    # Printed labels around the example (Roman numerals, figured bass,
+    # comments), kept verbatim after the notes field.
+    labels: str = ""
 
     @property
     def notes(self) -> list[MusicNote]:
@@ -105,6 +108,8 @@ def example_to_token(example: MusicExample) -> str:
     notes = " | ".join(measures)
     if notes:
         parts.append(f"notes={notes}")
+    if example.labels:
+        parts.append(f"labels={example.labels}")
     return MUSIC_TOKEN_PREFIX + ":" + ";".join(parts)
 
 
@@ -223,6 +228,8 @@ def _parse_canonical(body: str) -> MusicExample | None:
                 return None
         elif key == "notes":
             notes_field = value
+        elif key == "labels":
+            example.labels = value
         else:
             return None
     if not notes_field:
@@ -251,6 +258,11 @@ def _legacy_clef(raw: str) -> str:
     if match:
         value = match.group(1).lower()
         return {"g": "treble", "f": "bass", "c": "alto"}.get(value, value)
+    match = re.search(
+        r"\bclef\s*[\(\{=]?\s*[\"']?(treble|bass|alto|tenor)\b",
+        raw, re.IGNORECASE)
+    if match:
+        return match.group(1).lower()
     match = re.search(r"\\setclef\s*\{?\d+\}?\s*\{?(\d)\}?", raw)
     if match:
         return {"0": "treble", "3": "alto", "4": "tenor",
@@ -286,6 +298,9 @@ def _legacy_meter(raw: str) -> str:
     if match:
         value = match.group(1)
         return "C" if value.lower() == "c" else value
+    match = re.search(r"\btime\s*\{?\s*(\d+)\s*/\s*(\d+)\s*\}?", raw)
+    if match:
+        return f"{match.group(1)}/{match.group(2)}"
     return ""
 
 
@@ -297,6 +312,16 @@ def _legacy_key(raw: str) -> int:
     match = re.search(r"\bkey\s*=\s*(-?\d+)\b", raw)
     if match:
         return max(-7, min(7, int(match.group(1))))
+    match = re.search(
+        r"\bkey\s+([A-Ga-g])([#b♯♭]?)\s+(major|minor)\b", raw, re.IGNORECASE)
+    if match:
+        letter = match.group(1).upper()
+        accidental = _accidental_value(match.group(2) or "")
+        base = {"F": -1, "C": 0, "G": 1, "D": 2, "A": 3, "E": 4, "B": 5}[letter]
+        value = base + 7 * accidental
+        if match.group(3).lower() == "minor":
+            value -= 3
+        return max(-7, min(7, value))
     return 0
 
 
@@ -636,6 +661,109 @@ def _legacy_looks_like_notation(raw: str) -> bool:
     return bool(re.search(r"[A-Ga-g][#b♯♭]?\d", raw))
 
 
+def _parse_plain_lilypond(
+    raw: str,
+) -> list[list[MusicNote]] | None:
+    """Parse backslash-free LilyPond lines (``clef treble`` headers plus
+    notes like ``g'4 e'8 r | c'2 |``).
+
+    Octave marks are LilyPond absolute: unmarked is octave 3, each ``'``
+    adds one and each ``,`` subtracts one (``c'`` is middle C, C4).
+    Scaffolding/header words are dropped first; any remaining token that
+    is not a note, rest, chord, bar or tie rejects the whole block.
+    """
+    text = raw.strip()
+    if not text or "\\" in text:
+        return None
+    text = re.sub(r"(?i)\bnew\s+Staff(?:Group)?\b", " ", text)
+    text = re.sub(r"(?i)\bStaffGroup\b", " ", text)
+    # Header directives only at a line start or right after an opening
+    # brace: a mid-line word like "Clef" in prose/table text must not be
+    # stripped into a fake pitch.
+    text = re.sub(
+        r"(?im)(^|[{\n])(\s*key\s+[A-Ga-g][#b♯♭]?\s+(?:major|minor)\b)",
+        r"\1", text)
+    text = re.sub(
+        r"(?im)(^|[{\n])(\s*time\s+\d+\s*/\s*\d+)", r"\1", text)
+    text = re.sub(
+        r"(?im)(^|[{\n])(\s*clef\s*[\(\{]?\s*[A-Za-z]*\s*[\)\}]?)",
+        r"\1", text)
+    text = re.sub(r'(?im)^[ \t]*bar\s+"[^"]*"', " | ", text)
+    text = text.replace("<<", " ").replace(">>", " ")
+    text = re.sub(
+        r"<([^>]*)>",
+        lambda m: "<" + "".join(m.group(1).split()) + ">", text)
+    text = text.replace("{", " ").replace("}", " ")
+    pitch_re = r"([A-Ga-g])(isis|eses|is|es|##|bb|#|b|♯♯|♭♭|♯|♭|♮)?([',]*)"
+
+    def octave_of(marks: str) -> int:
+        return 3 + marks.count("'") - marks.count(",")
+
+    measures: list[list[MusicNote]] = []
+    current: list[MusicNote] = []
+    last_duration = 4
+    found = False
+    for token in text.split():
+        if token == "|":
+            if current:
+                measures.append(current)
+                current = []
+            continue
+        if token == "~":
+            continue
+        dotted = False
+        if token.startswith("<"):
+            match = re.fullmatch(r"<(.+?)>(\d*)(\.?)", token)
+            if not match:
+                return None
+            inside, dur_s, dot = match.groups()
+            pitches: list[MusicPitch] = []
+            pos = 0
+            while pos < len(inside):
+                pm = re.match(pitch_re, inside[pos:])
+                if not pm:
+                    return None
+                letter, acc, marks = pm.groups()
+                pitches.append(MusicPitch(
+                    letter.upper(), _accidental_value(acc or ""),
+                    octave_of(marks)))
+                pos += pm.end()
+            if not pitches:
+                return None
+            if dur_s and dur_s not in _DURATIONS:
+                return None
+            duration = _DURATIONS.get(dur_s, last_duration) if dur_s else last_duration
+            current.append(MusicNote(pitches, duration, bool(dot)))
+            last_duration = duration
+            found = True
+            continue
+        match = re.fullmatch(
+            r"([A-Ga-gRr])"
+            r"(isis|eses|is|es|##|bb|#|b|♯♯|♭♭|♯|♭|♮)?([',]*)(\d*)(\.?)",
+            token)
+        if not match:
+            return None
+        letter, acc, marks, dur_s, dot = match.groups()
+        if dur_s and dur_s not in _DURATIONS:
+            return None
+        duration = _DURATIONS.get(dur_s, last_duration) if dur_s else last_duration
+        if letter in "Rr":
+            if acc:
+                return None
+            current.append(MusicNote([], duration, bool(dot)))
+        else:
+            current.append(MusicNote(
+                [MusicPitch(
+                    letter.upper(), _accidental_value(acc or ""),
+                    octave_of(marks))],
+                duration, bool(dot)))
+            found = True
+        last_duration = duration
+    if current:
+        measures.append(current)
+    return measures if found else None
+
+
 def _parse_legacy(raw: str) -> MusicExample | None:
     text = raw.strip()
     if not text:
@@ -648,6 +776,8 @@ def _parse_legacy(raw: str) -> MusicExample | None:
     if "\\" not in text and "&" not in text:
         measures = _parse_plain_note_sequence(
             text, default_octave=default_octave)
+    if not measures and "\\" not in text:
+        measures = _parse_plain_lilypond(text)
     if not measures and _legacy_looks_like_notation(text):
         region = _legacy_notes_region(text)
         measures = _parse_legacy_explicit_notes(
@@ -690,6 +820,20 @@ def parse_music_body(raw: str) -> MusicExample | None:
         canonical = _parse_canonical(text)
         if canonical is not None:
             return canonical
+    # Multi-staff plain LilyPond (``new Staff`` groups): parse the first
+    # staff that yields notes instead of merging every staff into one.
+    staff_starts = [
+        m.start() for m in re.finditer(r"new\s+Staff", text, re.IGNORECASE)
+    ]
+    if staff_starts:
+        for position, start in enumerate(staff_starts):
+            end = (
+                staff_starts[position + 1]
+                if position + 1 < len(staff_starts) else len(text)
+            )
+            parsed = _parse_legacy(text[start:end])
+            if parsed is not None and parsed.has_notes:
+                return parsed
     return _parse_legacy(text)
 
 

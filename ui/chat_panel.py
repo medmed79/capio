@@ -1763,13 +1763,18 @@ class ChatPanel(QWidget):
         """
         document = self.transcript.document()
         colors = self._theme_colors or {}
-        selection = QColor(colors.get("selection", "#e7edf3"))
-        if selection.lightness() >= 128:
-            code_background = QColor("#e7edf3")
-            code_foreground = QColor("#36566f")
-        else:
-            code_background = selection
-            code_foreground = QColor(colors.get("text", "#F0F6FC"))
+        # Barely-there strip: a fixed blue tint at 10% over the surface,
+        # independent of the theme accent, the selection color and the
+        # yellow speech highlight (each color stays its own).
+        surface = QColor(colors.get("surface", "#21262D"))
+        tint = QColor("#4A90D9")
+        blend = 0.10
+        code_background = QColor(
+            round(surface.red() + (tint.red() - surface.red()) * blend),
+            round(surface.green() + (tint.green() - surface.green()) * blend),
+            round(surface.blue() + (tint.blue() - surface.blue()) * blend),
+        )
+        code_foreground = QColor(colors.get("text", "#F0F6FC"))
         base_size = self.transcript.font().pointSizeF()
         if base_size <= 0:
             base_size = 12.0

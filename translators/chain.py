@@ -800,13 +800,14 @@ def _prepare_translation(text: str) -> str:
 
     # Examples are visual landmarks, not reading matter: reduce every fenced
     # music block to one compact line. Readable notation becomes a canonical
-    # CAPIO-MUSIC token that chat and popup engrave as a small staff; anything
-    # the parser cannot read falls back to a quiet marker. The fence stays in
-    # place so speech and highlight skip the example wholly.
+    # CAPIO-MUSIC token; anything the parser cannot read stays verbatim in
+    # the fence (shown as a code strip in chat and popup, labels and all)
+    # instead of collapsing to a marker. The fence stays in place so speech
+    # and highlight skip the example wholly.
     def collapse_music_block(match: re.Match[str]) -> str:
         body = match.group(2)
         token = tokenize_music_body(body)
-        line = token if token else "♪ ♪ ♪"
+        line = token or body.strip() or "♪ ♪ ♪"
         return match.group(1) + line + "\n" + match.group(3)
 
     text = _MUSIC_FENCE.sub(collapse_music_block, text)
