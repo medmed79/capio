@@ -1407,6 +1407,9 @@ def main():
     setup_logging(stream=True)
     from translators import usage
     usage.start_session()
+    from config.app_icon import AUMID_FLOAT, apply_app_user_model_id
+
+    apply_app_user_model_id(AUMID_FLOAT)
     app = QApplication(sys.argv)
     app.setApplicationName("Capio")
     app.setApplicationVersion(APP_VERSION)

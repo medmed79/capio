@@ -18,7 +18,17 @@ $entryPoint = if ($Mode -eq "float") { "main_02.py" } else { "main.py" }
 $script = Join-Path $root $entryPoint
 
 function Start-Capio {
-    Start-Process -FilePath $venvPythonw -ArgumentList @("`"$script`"") -WorkingDirectory $root
+    # Launch through the generated shortcut when there is one, so the
+    # shell associates this window with Capio (icon + taskbar identity)
+    # instead of a bare pythonw.exe invocation.
+    $lnkName = if ($Mode -eq "float") { "CapioFloat.lnk" } else { "CapioReader.lnk" }
+    $lnk = Join-Path $root $lnkName
+    if (Test-Path -LiteralPath $lnk) {
+        Start-Process -FilePath $lnk
+    }
+    else {
+        Start-Process -FilePath $venvPythonw -ArgumentList @("`"$script`"") -WorkingDirectory $root
+    }
 }
 
 function New-CapioShortcuts {
@@ -32,34 +42,79 @@ function New-CapioShortcuts {
     try {
         $shell = New-Object -ComObject WScript.Shell
         $targets = @(
-            @{ Name = "CapioReader"; Exe = (Join-Path $root "dist\CapioReader\CapioReader.exe"); Script = (Join-Path $root "main.py"); Icon = (Join-Path $root "assets\capio-reader.ico") },
-            @{ Name = "CapioFloat"; Exe = (Join-Path $root "dist\CapioFloat\CapioFloat.exe"); Script = (Join-Path $root "main_02.py"); Icon = (Join-Path $root "assets\capio-float.ico") }
+            @{ Name = "CapioReader"; StartName = "Capio Reader.lnk"; Exe = (Join-Path $root "dist\CapioReader\CapioReader.exe"); Script = (Join-Path $root "main.py"); Icon = (Join-Path $root "assets\capio-reader.ico") },
+            @{ Name = "CapioFloat"; StartName = "Capio Float.lnk"; Exe = (Join-Path $root "dist\CapioFloat\CapioFloat.exe"); Script = (Join-Path $root "main_02.py"); Icon = (Join-Path $root "assets\capio-float.ico") }
         )
+        # Start-menu registration: the app sets its explicit AppUserModelID
+        # only when its Start-menu shortcut exists (config/app_icon.py),
+        # which is what makes the taskbar button show the Capio icon
+        # instead of pythonw's for venv launches.
+        $startDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Capio"
+        New-Item -ItemType Directory -Force -Path $startDir | Out-Null
         foreach ($t in $targets) {
-            $sc = $shell.CreateShortcut((Join-Path $root "$($t.Name).lnk"))
-            if (Test-Path -LiteralPath $t.Exe) {
-                $sc.TargetPath = $t.Exe
-                $sc.Arguments = ""
-                $sc.WorkingDirectory = Split-Path -Parent $t.Exe
-                $sc.IconLocation = "$($t.Exe),0"
+            foreach ($lnkPath in @(
+                (Join-Path $root "$($t.Name).lnk"),
+                (Join-Path $startDir $t.StartName)
+            )) {
+                $sc = $shell.CreateShortcut($lnkPath)
+                if (Test-Path -LiteralPath $t.Exe) {
+                    $sc.TargetPath = $t.Exe
+                    $sc.Arguments = ""
+                    $sc.WorkingDirectory = Split-Path -Parent $t.Exe
+                    $sc.IconLocation = "$($t.Exe),0"
+                }
+                elseif (Test-Path -LiteralPath $venvPythonw) {
+                    $sc.TargetPath = $venvPythonw
+                    $sc.Arguments = '"' + $t.Script + '"'
+                    $sc.WorkingDirectory = $root
+                    $sc.IconLocation = "$($t.Icon),0"
+                }
+                else {
+                    continue
+                }
+                $sc.Description = "Capio $($t.Name)"
+                $sc.Save()
             }
-            elseif (Test-Path -LiteralPath $venvPythonw) {
-                $sc.TargetPath = $venvPythonw
-                $sc.Arguments = '"' + $t.Script + '"'
-                $sc.WorkingDirectory = $root
-                $sc.IconLocation = "$($t.Icon),0"
-            }
-            else {
-                continue
-            }
-            $sc.Description = "Capio $($t.Name)"
-            $sc.Save()
         }
-        Write-Host "Shortcuts ready: CapioReader.lnk and CapioFloat.lnk in this folder."
+        Write-Host "Shortcuts ready: CapioReader.lnk and CapioFloat.lnk in this folder (also in Start menu under Capio)."
     }
     catch {
         Write-Host "Could not create shortcuts (run.bat still works): $($_.Exception.Message)" -ForegroundColor Yellow
     }
+}
+
+function Build-CapioExes {
+    # Build the real .exe apps once, during first-time setup. A venv
+    # pythonw launch can never show anything but Python's icon in the
+    # taskbar (the shell groups by process image), while the built
+    # executables carry Capio's own icon and pin correctly. The onedir
+    # layout starts as fast as the script launch (no per-launch unpack).
+    # Any failure here is non-fatal: shortcuts then fall back to the
+    # venv launcher and the app still runs.
+    $readerExe = Join-Path $root "dist\CapioReader\CapioReader.exe"
+    $floatExe = Join-Path $root "dist\CapioFloat\CapioFloat.exe"
+    if ((Test-Path -LiteralPath $readerExe) -and (Test-Path -LiteralPath $floatExe)) {
+        return
+    }
+    Write-Host "[build] Building Capio executables (one time; a few minutes)..." -ForegroundColor Yellow
+    & $venvPython -m pip install --disable-pip-version-check --timeout 60 --retries 3 "PyInstaller>=6"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[build] Could not install PyInstaller; continuing with the script launchers." -ForegroundColor Yellow
+        return
+    }
+    & $venvPython (Join-Path $root "tools\make_icons.py")
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[build] Icon generation failed; continuing with the script launchers." -ForegroundColor Yellow
+        return
+    }
+    foreach ($spec in @("tools\capio_reader_onedir.spec", "tools\capio_float_onedir.spec")) {
+        & $venvPython -m PyInstaller (Join-Path $root $spec) --noconfirm
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "[build] $spec failed; continuing with whatever was built." -ForegroundColor Yellow
+            return
+        }
+    }
+    Write-Host "[build] Executables built in dist\CapioReader and dist\CapioFloat."
 }
 
 try { $Host.UI.RawUI.WindowTitle = "Capio Setup" } catch { }
@@ -227,6 +282,7 @@ if (-not $dependenciesWork) {
         Stop-WithGuidance "Library installation failed. Check your internet connection and try again."
     }
     Set-Content -LiteralPath $marker -Value $requirementsHash -Encoding ASCII
+    Build-CapioExes
 }
 else {
     Write-Host "[3/4] Required libraries are already installed."

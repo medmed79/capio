@@ -4637,6 +4637,9 @@ def main():
 
     from translators import usage
     usage.start_session()
+    from config.app_icon import AUMID_READER, apply_app_user_model_id
+
+    apply_app_user_model_id(AUMID_READER)
     app = QApplication(sys.argv)
     app.setApplicationName("Capio")
     app.setApplicationVersion(APP_VERSION)

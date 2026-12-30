@@ -4,10 +4,16 @@ Windows draws the taskbar button from the window's icon (`WM_SETICON`), not
 from the .exe resource alone, so every entry point has to call
 `apply_window_icon()`.
 
-Deliberately no `SetCurrentProcessExplicitAppUserModelID()` here: on current
-Windows 11 builds, setting an AppUserModelID that has no registered shortcut
-makes the taskbar button disappear entirely (verified against a minimal Qt
-window). Each .exe already gets its own taskbar group from its executable path.
+Taskbar identity is a separate problem: without an explicit AppUserModelID
+the shell groups the button under the *process image*, which for a
+source/venv launch is pythonw.exe — hence a Python icon in the taskbar no
+matter what window icon the app sets (and pinning then pins Python).
+`apply_app_user_model_id()` fixes that with a Capio-specific ID, but only
+when setup has registered a shortcut carrying the same ID in the Start
+menu: on current Windows 11 builds an AppUserModelID with no registered
+shortcut makes the taskbar button disappear entirely (verified against a
+minimal Qt window). Setup creates those shortcuts before first launch;
+launches that never went through setup simply keep the default identity.
 
 The .ico files live in `assets/`. A frozen build carries them inside the
 PyInstaller bundle; when an `assets/` folder sits next to the .exe it wins, so
@@ -61,3 +67,46 @@ def apply_window_icon(app, name: str = ICON_READER) -> bool:
         return False
     app.setWindowIcon(icon)
     return True
+
+
+AUMID_READER = "Capio.Reader"
+AUMID_FLOAT = "Capio.Float"
+
+# Start-menu shortcut basenames setup creates alongside the AUMID.
+_SHORTCUT_NAMES = {
+    AUMID_READER: "Capio Reader.lnk",
+    AUMID_FLOAT: "Capio Float.lnk",
+}
+
+
+def _registered_shortcut_exists(aumid: str) -> bool:
+    name = _SHORTCUT_NAMES.get(aumid)
+    appdata = __import__("os").environ.get("APPDATA", "")
+    if not name or not appdata:
+        return False
+    marker = (
+        Path(appdata)
+        / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Capio"
+        / name
+    )
+    return marker.is_file()
+
+
+def apply_app_user_model_id(aumid: str) -> bool:
+    """Give this process the Capio taskbar identity, when registered.
+
+    Returns False (leaving the default identity untouched) on non-Windows
+    or when setup has not created the matching Start-menu shortcut, so a
+    bare `python main.py` launch can never lose its taskbar button.
+    """
+    if sys.platform != "win32" or not _registered_shortcut_exists(aumid):
+        return False
+    try:
+        import ctypes
+
+        result = ctypes.windll.shell32.SHSetCurrentProcessExplicitAppUserModelID(
+            aumid
+        )
+        return result == 0
+    except Exception:
+        return False
