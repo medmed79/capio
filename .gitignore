@@ -43,6 +43,10 @@ dist/
 # Built executables copied to the project root (rebuild instead of uploading)
 /CapioReader.exe
 /CapioFloat.exe
+# Shortcuts carry this machine's absolute paths; setup/bootstrap.ps1
+# (re)creates them for the local copy with correct targets and icons.
+/CapioReader.lnk
+/CapioFloat.lnk
 
 # Local test and profiling artifacts
 _probe*.py

@@ -21,6 +21,49 @@ function Start-Capio {
     Start-Process -FilePath $venvPythonw -ArgumentList @("`"$script`"") -WorkingDirectory $root
 }
 
+function New-CapioShortcuts {
+    # (Re)create the project shortcuts for THIS copy of the app. The .lnk
+    # files carry absolute paths, so copies shipped inside a downloaded
+    # archive always point at the wrong machine (and show a blank icon
+    # when their target .exe is absent). Generating them here, after the
+    # environment exists, makes the icons and targets correct anywhere:
+    # a built .exe when there is one, otherwise the venv launcher with
+    # the bundled .ico assets.
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $targets = @(
+            @{ Name = "CapioReader"; Exe = (Join-Path $root "dist\CapioReader\CapioReader.exe"); Script = (Join-Path $root "main.py"); Icon = (Join-Path $root "assets\capio-reader.ico") },
+            @{ Name = "CapioFloat"; Exe = (Join-Path $root "dist\CapioFloat\CapioFloat.exe"); Script = (Join-Path $root "main_02.py"); Icon = (Join-Path $root "assets\capio-float.ico") }
+        )
+        foreach ($t in $targets) {
+            $sc = $shell.CreateShortcut((Join-Path $root "$($t.Name).lnk"))
+            if (Test-Path -LiteralPath $t.Exe) {
+                $sc.TargetPath = $t.Exe
+                $sc.Arguments = ""
+                $sc.WorkingDirectory = Split-Path -Parent $t.Exe
+                $sc.IconLocation = "$($t.Exe),0"
+            }
+            elseif (Test-Path -LiteralPath $venvPythonw) {
+                $sc.TargetPath = $venvPythonw
+                $sc.Arguments = '"' + $t.Script + '"'
+                $sc.WorkingDirectory = $root
+                $sc.IconLocation = "$($t.Icon),0"
+            }
+            else {
+                continue
+            }
+            $sc.Description = "Capio $($t.Name)"
+            $sc.Save()
+        }
+        Write-Host "Shortcuts ready: CapioReader.lnk and CapioFloat.lnk in this folder."
+    }
+    catch {
+        Write-Host "Could not create shortcuts (run.bat still works): $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+}
+
+try { $Host.UI.RawUI.WindowTitle = "Capio Setup" } catch { }
+
 # A configured installation can start directly from its own environment.
 # Avoid probing the system Python and importing the full dependency stack
 # in a separate process on every launch. SetupOnly retains the full check.
@@ -45,6 +88,7 @@ if (-not $SetupOnly -and $installedHash -eq $requirementsHash `
         -and (Test-Path -LiteralPath $venvPython) `
         -and (Test-Path -LiteralPath $venvPythonw) `
         -and -not $missingDependency) {
+    New-CapioShortcuts
     Start-Capio
     exit 0
 }
@@ -101,6 +145,30 @@ if (-not $pythonCommand) {
 }
 
 if (-not $pythonCommand) {
+    # Fall back to direct install locations. PATH may only carry the
+    # Microsoft Store execution-alias stub, which is unreliable here.
+    $pythonDirs = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python"),
+        "C:\Program Files"
+    )
+    foreach ($dir in $pythonDirs) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        $found = Get-ChildItem -LiteralPath $dir -Directory -Filter "Python3*" -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending
+        foreach ($candidateDir in $found) {
+            $candidate = Join-Path $candidateDir.FullName "python.exe"
+            if (-not (Test-Path -LiteralPath $candidate)) { continue }
+            $candidateVersion = Test-PythonVersion $candidate @()
+            if ($candidateVersion) {
+                $pythonCommand = $candidate
+                break
+            }
+        }
+        if ($pythonCommand) { break }
+    }
+}
+
+if (-not $pythonCommand) {
     Stop-WithGuidance `
         "Python 3.10 or newer is required. Install Python for Windows, enable the Python Launcher, then run this file again." `
         "https://www.python.org/downloads/windows/"
@@ -111,11 +179,25 @@ if ($candidateVersion -lt [version]"3.10") {
         "https://www.python.org/downloads/windows/"
 }
 
+Write-Host ""
 Write-Host "Capio setup" -ForegroundColor Cyan
-Write-Host "Using Python $candidateVersion"
+Write-Host "[1/4] Using Python $candidateVersion ($pythonCommand)"
+
+$venvBroken = $false
+if (Test-Path -LiteralPath $venvPython) {
+    & $venvPython -c "import sys" 2>$null | Out-Null
+    $venvBroken = ($LASTEXITCODE -ne 0)
+}
+if ($venvBroken) {
+    # A half-created environment from an interrupted first run: move it
+    # aside (nothing is deleted) and create a clean one.
+    $broken = Join-Path $root (".venv-broken-" + (Get-Date -Format "yyyyMMddHHmmss"))
+    Write-Host "The existing environment is damaged; moving it to $broken and recreating it..."
+    Move-Item -LiteralPath $venv -Destination $broken
+}
 
 if (-not (Test-Path -LiteralPath $venvPython)) {
-    Write-Host "Creating the private project environment..."
+    Write-Host "[2/4] Creating the private project environment (one time only)..."
     & $pythonCommand @pythonPrefix -m venv $venv
     if ($LASTEXITCODE -ne 0) {
         Stop-WithGuidance "Could not create the project Python environment."
@@ -129,15 +211,25 @@ if ($installedHash -eq $requirementsHash) {
 }
 
 if (-not $dependenciesWork) {
-    Write-Host "Downloading and installing required libraries. This can take several minutes..." -ForegroundColor Yellow
-    & $venvPython -m pip install -r $requirements[0] -r $requirements[1]
-    if ($LASTEXITCODE -ne 0) {
+    Write-Host "[3/4] Downloading and installing required libraries. This can take several minutes; progress is shown below..." -ForegroundColor Yellow
+    $pipOk = $false
+    foreach ($pipAttempt in 1..2) {
+        & $venvPython -m pip install --disable-pip-version-check --timeout 60 --retries 3 -r $requirements[0] -r $requirements[1]
+        if ($LASTEXITCODE -eq 0) {
+            $pipOk = $true
+            break
+        }
+        if ($pipAttempt -eq 1) {
+            Write-Host "Installation hit a network problem; retrying once..." -ForegroundColor Yellow
+        }
+    }
+    if (-not $pipOk) {
         Stop-WithGuidance "Library installation failed. Check your internet connection and try again."
     }
     Set-Content -LiteralPath $marker -Value $requirementsHash -Encoding ASCII
 }
 else {
-    Write-Host "Required libraries are already installed."
+    Write-Host "[3/4] Required libraries are already installed."
 }
 
 if ($SetupOnly) {
@@ -145,5 +237,7 @@ if ($SetupOnly) {
     exit 0
 }
 
-Write-Host "Starting $entryPoint..."
+Write-Host "[4/4] Creating desktop shortcuts for this copy..."
+New-CapioShortcuts
+Write-Host "Starting $entryPoint... (this setup window will close; Capio opens in its own window)" -ForegroundColor Green
 Start-Capio
