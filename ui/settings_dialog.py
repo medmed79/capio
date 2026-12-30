@@ -1503,6 +1503,13 @@ class SettingsDialog(QDialog):
         self.engine_hint.setStyleSheet("font-size: 14px; background: transparent; border: none;")
         form.addRow("", self.engine_hint)
 
+        self.thinking_level_label = QLabel("Thinking")
+        self.thinking_level = QComboBox()
+        self.thinking_level.setObjectName("thinkingLevel")
+        self.thinking_level.setToolTip(
+            "Reasoning effort for models that support thinking levels")
+        form.addRow(self.thinking_level_label, self.thinking_level)
+
         self._fill_model_combo()
         self._select_model(resolve_model(self._settings))
 
@@ -3500,6 +3507,60 @@ class SettingsDialog(QDialog):
             f"border: 1px solid {colors['warning']}; }}"
         )
 
+    def _refresh_card_thinking_level(self, card) -> None:
+        combo = getattr(card, "_cp_thinking", None)
+        label = getattr(card, "_cp_thinking_label", None)
+        model_combo = getattr(card, "_cp_model", None)
+        if combo is None or label is None or model_combo is None:
+            return
+        from translators import registry
+        cid = str(card.property("cp_id") or "")
+        model_text = model_combo.currentText().strip()
+        synthetic_entry = {
+            "id": cid,
+            "base_url": card._cp_base.text().strip(),  # type: ignore[attr-defined]
+            "reasoning_enabled": bool(card._cp_reasoning.isChecked()),  # type: ignore[attr-defined]
+            "model": model_text,
+        }
+        settings = {
+            **self._settings,
+            "custom_providers": [synthetic_entry],
+        }
+        model_id = (
+            registry.custom_model_id(cid, model_text) if model_text else ""
+        )
+        levels = (
+            registry.thinking_levels_for(model_id, settings)
+            if model_id else ()
+        )
+        visible = bool(levels)
+        label.setVisible(visible)
+        combo.setVisible(visible)
+        if not visible:
+            return
+        saved_level = ""
+        for entry in (self._settings.get("custom_providers") or []):
+            if isinstance(entry, dict) and str(entry.get("id", "")) == cid:
+                saved_level = str(entry.get("thinking_level", "") or "")
+                break
+        current = combo.currentData() or saved_level
+        labels = {
+            "minimal": "Minimal", "low": "Low", "medium": "Medium",
+            "high": "High", "xhigh": "Extra high",
+        }
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Auto", "")
+        for level in levels:
+            combo.addItem(labels.get(level, level.title()), level)
+        index = combo.findData(current) if current in levels else 0
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+
+    def _refresh_all_card_thinking_levels(self) -> None:
+        for card in getattr(self, "_custom_cards", []):
+            self._refresh_card_thinking_level(card)
+
     def _make_custom_card(self, entry: dict, stripe_color: str) -> QWidget:
         cid = str(entry.get("id", "")).strip()
         name = str(entry.get("name", "")).strip() or cid
@@ -3684,6 +3745,16 @@ class SettingsDialog(QDialog):
         model_holder.setLayout(model_row)
         form.addRow("Model", model_holder)
 
+        thinking_label = QLabel("Thinking")
+        thinking_combo = QComboBox()
+        thinking_combo.setObjectName("thinkingLevel")
+        thinking_combo.setToolTip(
+            "Reasoning effort for this provider's model, when it supports "
+            "thinking levels")
+        form.addRow(thinking_label, thinking_combo)
+        model_combo.currentTextChanged.connect(
+            lambda _t, _c=card: self._refresh_card_thinking_level(_c))
+
         caps_panel = QFrame()
         caps_panel.setObjectName("providerCapabilities")
         caps_panel.setStyleSheet(
@@ -3707,6 +3778,8 @@ class SettingsDialog(QDialog):
         reasoning_check.setToolTip("Gemma 2 does not support reasoning." if not reasoning_supported else "When enabled, send reasoning/thinking options with requests.")
         reasoning_check.toggled.connect(lambda _v, _id=cid: self._on_custom_reasoning_toggled(_id))
         reasoning_check.toggled.connect(self._persist_toggled_settings)
+        reasoning_check.toggled.connect(
+            lambda _v, _c=card: self._refresh_card_thinking_level(_c))
         caps_layout.addWidget(reasoning_check)
         reasoning_detect_btn = QPushButton("Detect")
         reasoning_detect_btn.setFixedWidth(72)
@@ -3759,6 +3832,9 @@ class SettingsDialog(QDialog):
         card._cp_vision = vision_check  # type: ignore[attr-defined]
         card._cp_vision_detect = vision_detect_btn  # type: ignore[attr-defined]
         card._cp_vision_detect_all = vision_detect_all_btn  # type: ignore[attr-defined]
+        card._cp_thinking = thinking_combo  # type: ignore[attr-defined]
+        card._cp_thinking_label = thinking_label  # type: ignore[attr-defined]
+        self._refresh_card_thinking_level(card)
 
         wrapper = QWidget()
         wrapper.setLayout(form)
@@ -3818,7 +3894,7 @@ class SettingsDialog(QDialog):
         import secrets as _secrets
         cid = f"custom-{_secrets.token_hex(4)}"
         providers = list(self._settings.get("custom_providers") or [])
-        providers.append({"id": cid, "name": name, "base_url": base_url, "api_key": "", "model": "", "enabled": True, "reasoning_enabled": False, "vision_enabled": False})
+        providers.append({"id": cid, "name": name, "base_url": base_url, "api_key": "", "model": "", "enabled": True, "reasoning_enabled": False, "vision_enabled": False, "thinking_level": ""})
         self._settings["custom_providers"] = providers
         self._rebuild_custom_cards()
         self._on_credentials_changed()
@@ -5449,9 +5525,38 @@ class SettingsDialog(QDialog):
                 "background: transparent; border: none;"
             )
 
+    def _update_thinking_level_row(self) -> None:
+        combo = getattr(self, "thinking_level", None)
+        label = getattr(self, "thinking_level_label", None)
+        if combo is None or label is None:
+            return
+        from translators import registry
+        levels = registry.thinking_levels_for(
+            self._current_model(), self._settings)
+        visible = bool(levels)
+        label.setVisible(visible)
+        combo.setVisible(visible)
+        if not visible:
+            return
+        current = combo.currentData() or str(
+            self._settings.get("thinking_level", "") or "")
+        labels = {
+            "minimal": "Minimal", "low": "Low", "medium": "Medium",
+            "high": "High", "xhigh": "Extra high",
+        }
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItem("Auto", "")
+        for level in levels:
+            combo.addItem(labels.get(level, level.title()), level)
+        index = combo.findData(current) if current in levels else 0
+        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.blockSignals(False)
+
     def _update_engine_hint(self) -> None:
         from translators import registry
         model = self._current_model()
+        self._update_thinking_level_row()
         creds = dict(self._credentials())
         ok, reason = registry.availability(model, creds)
         status = ("Ready — this model will translate." if ok else reason)
@@ -5551,6 +5656,7 @@ class SettingsDialog(QDialog):
         chosen = self._current_model()
         self._fill_model_combo()
         self._select_model(chosen)
+        self._refresh_all_card_thinking_levels()
         if errors:
             detail = "\n".join(
                 f"{provider}: {message}" for provider, message in errors.items())
@@ -5712,6 +5818,17 @@ class SettingsDialog(QDialog):
             "translation_font": "",
             "translation_font_arabic": self.arabic_font.currentData() or "",
             "translation_font_latin": self.latin_font.currentData() or "",
+            # isHidden() (explicitly hidden by _update_thinking_level_row
+            # because the model has no levels), NOT isVisible(): the
+            # latter is also False whenever another settings tab is showing
+            # or an ancestor is collapsed, which silently wiped the saved
+            # level on every ordinary Save.
+            "thinking_level": (
+                (self.thinking_level.currentData() or "")
+                if getattr(self, "thinking_level", None) is not None
+                and not self.thinking_level.isHidden()
+                else ""
+            ),
             "arabic_tashkeel": self.arabic_tashkeel.isChecked(),
             "automatic_speech_voice": (
                 self.automatic_speech_voice.isChecked()
@@ -5761,6 +5878,16 @@ class SettingsDialog(QDialog):
                         entry["enabled"] = bool(card._cp_enabled.isChecked())  # type: ignore[attr-defined]
                         entry["reasoning_enabled"] = bool(card._cp_reasoning.isChecked())  # type: ignore[attr-defined]
                         entry["vision_enabled"] = bool(card._cp_vision.isChecked())  # type: ignore[attr-defined]
+                        thinking_combo = getattr(card, "_cp_thinking", None)  # type: ignore[attr-defined]
+                        # Not isVisible(): a collapsed provider card hides
+                        # its descendants without hiding the combo itself,
+                        # and that must not wipe the saved level.
+                        entry["thinking_level"] = (
+                            (thinking_combo.currentData() or "")
+                            if thinking_combo is not None
+                            and not thinking_combo.isHidden()
+                            else ""
+                        )
                     except RuntimeError:
                         pass
                     break

@@ -1058,6 +1058,11 @@ def chunk_text(text: str, limit: int = MAX_CHUNK) -> list[str]:
 
 
 def translate(text: str, settings: dict) -> tuple[str, str]:
+    with registry.thinking_level_context(settings):
+        return _translate_impl(text, settings)
+
+
+def _translate_impl(text: str, settings: dict) -> tuple[str, str]:
     """Returns (translated_text, engine_badge).
 
     A long selection is split into chunks, so several engines can answer the
@@ -1088,6 +1093,11 @@ def translate(text: str, settings: dict) -> tuple[str, str]:
 
 
 def translate_image(image, settings: dict) -> tuple[str, str]:
+    with registry.thinking_level_context(settings):
+        return _translate_image_impl(image, settings)
+
+
+def _translate_image_impl(image, settings: dict) -> tuple[str, str]:
     """Send an image to the selected model's multimodal provider adapter."""
     from config.settings import resolve_model
 
@@ -1165,6 +1175,9 @@ def _translate_image_once(
             source_language=source_language,
             target_language=target_language,
             reasoning_enabled=reasoning,
+            thinking_level=(
+                str(entry.get("thinking_level", "") or "") or None
+            ) if entry else None,
         )
     elif provider == "custom":
         base = (settings.get("openai_base") or "").strip()
@@ -1237,6 +1250,11 @@ def _translate_image_once(
 
 
 def translate_image_stream(image, settings: dict):
+    with registry.thinking_level_context(settings):
+        yield from _translate_image_stream_impl(image, settings)
+
+
+def _translate_image_stream_impl(image, settings: dict):
     """Yield ("partial", accumulated_text, "") then ("done", text, badge)."""
     from config.settings import resolve_model
 
@@ -1293,6 +1311,9 @@ def translate_image_stream(image, settings: dict):
                 source_language=source_language,
                 target_language=target_language,
                 reasoning_enabled=reasoning,
+                thinking_level=(
+                    str(entry.get("thinking_level", "") or "") or None
+                ) if entry else None,
                 report=report,
             )
         if provider == "custom":
@@ -1397,6 +1418,11 @@ def _explain_router_image_failure(error: Exception, model: str,
 
 
 def translate_stream(text: str, settings: dict):
+    with registry.thinking_level_context(settings):
+        yield from _translate_stream_impl(text, settings)
+
+
+def _translate_stream_impl(text: str, settings: dict):
     """Yield ("partial", accumulated_text, "") then ("done", full, badge).
 
     Supported model adapters stream each chunk as it is generated. Providers
@@ -1874,6 +1900,9 @@ def _stream_single_custom_provider(chunk: str, s: dict):
             chunk, base, key, provider_model, instructions=instructions,
             source_language=source_language, target_language=target_language,
             reasoning_enabled=reasoning,
+            thinking_level=(
+                str(entry.get("thinking_level", "") or "") or None
+            ) if entry else None,
             report=usage_report,
         ):
             partial += delta
@@ -2148,6 +2177,9 @@ def _translate_chunk_locked(chunk: str, s: dict) -> tuple[str, str]:
                 chunk, base, key, provider_model, instructions=instructions,
                 source_language=source_language, target_language=target_language,
                 reasoning_enabled=reasoning,
+                thinking_level=(
+                    str(entry.get("thinking_level", "") or "") or None
+                ) if entry else None,
             ), f"🔧 custom: {registry.custom_provider_label(model, s)}"
         if registry.provider_of(model) in ("groq", "cf", "mistral"):
             base, key = registry.provider_creds(

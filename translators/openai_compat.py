@@ -16,6 +16,7 @@ from . import http_client as requests
 from PIL import Image
 
 from .prompt import output_token_budget, system_instructions, request_user_prompt
+from . import registry
 from .vision import encode_image, openai_image_messages
 
 TIMEOUT = 20
@@ -33,17 +34,67 @@ FALLBACK_TRAIL_HEADER = "X-Fallback-Trail"
 _QWEN3_VL_2B_IMAGE_OUTPUT_TOKENS = 8192
 
 
-def _reasoning_parameters(model: str, enabled: bool, base_url: str) -> dict:
+# Thought tokens consume the same max_tokens budget as the visible
+# reply on OpenAI-compatible endpoints (verified live against Google's
+# endpoint: at reasoning_effort=high a single paragraph's thoughts ran
+# into the thousands and a 4096 budget ended in finish_reason=length).
+# Reserve headroom proportional to the requested level; with no level
+# the budget is exactly what it was before.
+_THINKING_HEADROOM = {
+    "minimal": 0, "low": 1024, "medium": 4096, "high": 8192, "xhigh": 8192,
+}
+
+
+def _thinking_headroom(model: str, level: str | None = None) -> int:
+    if level is None:
+        from .registry import current_thinking_level
+
+        level = current_thinking_level()
+    level = (level or "").strip().casefold()
+    if level not in _THINKING_HEADROOM:
+        return 0
+    supported = registry.thinking_levels_for(model, None)
+    if supported:
+        level = registry.clamp_thinking_level(level, supported)
+    return _THINKING_HEADROOM.get(level, 0)
+
+
+def _reasoning_parameters(
+    model: str, enabled: bool, base_url: str, level: str | None = None,
+) -> dict:
     """Build provider-specific thinking controls without breaking Gemma 2."""
     normalized_model = model.strip().casefold().split(":", 1)[0]
     if normalized_model == "gemma2":
         return {}
+    if level is None:
+        from .registry import current_thinking_level
+        level = current_thinking_level()
+    level = (level or "").strip().casefold()
+    if level not in {"minimal", "low", "medium", "high", "xhigh"}:
+        level = ""
     try:
         is_ollama = urlsplit(base_url).port == 11434
     except ValueError:
         is_ollama = False
     if is_ollama:
-        return {"think": enabled}
+        return {"think": (level not in ("", "minimal")) if level else enabled}
+    # Google's OpenAI-compatible endpoint rejects the extra_body field
+    # (HTTP 400, verified live); reasoning_effort alone works there.
+    google_compat = "generativelanguage" in (base_url or "").casefold()
+    if level:
+        # Send only a rung this model accepts: a level saved for another
+        # model (minimal for a Gemini Pro, say) would otherwise ride
+        # along verbatim. Unknown models (no known scale) keep the
+        # requested level untouched.
+        supported = registry.thinking_levels_for(model, None)
+        if supported:
+            level = registry.clamp_thinking_level(level, supported)
+        params = {
+            "reasoning_effort": "high" if level == "xhigh" else level,
+        }
+        if not google_compat:
+            params["extra_body"] = {"reasoning": {"enabled": True}}
+        return params
     if not enabled:
         # Silence reasoning explicitly. Omitting the field is not the same
         # thing: gateways fall back to the model's own default, which on
@@ -52,10 +103,10 @@ def _reasoning_parameters(model: str, enabled: bool, base_url: str) -> dict:
         # 14,128 reasoning tokens, returned 0 characters, and took 52.6s;
         # with "none" it returned 1,548 characters in 11.6s.
         return {"reasoning_effort": "none"}
-    return {
-        "reasoning_effort": "medium",
-        "extra_body": {"reasoning": {"enabled": True}},
-    }
+    params = {"reasoning_effort": "medium"}
+    if not google_compat:
+        params["extra_body"] = {"reasoning": {"enabled": True}}
+    return params
 
 
 def _image_output_token_limit(model: str) -> int:
@@ -434,6 +485,7 @@ def list_model_groups(
                             )
                         ):
                             explicitly_free_models.add(model_id)
+                        registry.record_compat_model_thinking(model_id, entry)
                         if not group:
                             group = next(
                                 (
@@ -902,6 +954,7 @@ def stream_translate(
     timeout: int = TRANSLATION_TIMEOUT,
     report: dict | None = None,
     reasoning_enabled: bool = False,
+    thinking_level: str | None = None,
 ) -> Iterator[str]:
     """Yield the translation as SSE deltas arrive.
 
@@ -925,7 +978,8 @@ def stream_translate(
     payload: dict = {
         "model": model,
         "temperature": 0.3,
-        "max_tokens": output_token_budget(text, minimum=4096),
+        "max_tokens": output_token_budget(text, minimum=4096)
+        + _thinking_headroom(model, thinking_level),
         "stream": True,
         # Ask for the token counts the badge reports. Endpoints that do not
         # know this field reject it, and the retry below drops it.
@@ -933,7 +987,7 @@ def stream_translate(
         "messages": _messages_for(
             text, instructions, source_language, target_language),
     }
-    payload.update(_reasoning_parameters(model, reasoning_enabled, base))
+    payload.update(_reasoning_parameters(model, reasoning_enabled, base, thinking_level))
     response = _post_stream(payload, base, api_key, timeout)
     if report is not None:
         report["routed_via"] = routing_badge(response)
@@ -1014,12 +1068,14 @@ def translate(
     source_language: str = "auto",
     target_language: str = "ar",
     reasoning_enabled: bool = False,
+    thinking_level: str | None = None,
 ) -> str:
     base = base_url.rstrip("/")
     payload: dict = {
         "model": model,
         "temperature": 0.3,
-        "max_tokens": output_token_budget(text, minimum=4096),
+        "max_tokens": output_token_budget(text, minimum=4096)
+        + _thinking_headroom(model, thinking_level),
         "messages": [
             {"role": "system", "content": system_instructions(
                 instructions, source_language, target_language)},
@@ -1027,7 +1083,7 @@ def translate(
                 text, source_language, target_language)},
         ],
     }
-    payload.update(_reasoning_parameters(model, reasoning_enabled, base))
+    payload.update(_reasoning_parameters(model, reasoning_enabled, base, thinking_level))
     r = _post_with_rate_limit_retry(
         f"{base}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
@@ -1062,6 +1118,7 @@ def translate_image(
     target_language: str = "ar",
     report: dict | None = None,
     reasoning_enabled: bool = False,
+    thinking_level: str | None = None,
 ) -> str:
     payload: dict = {
         "model": model,
@@ -1071,7 +1128,7 @@ def translate_image(
             encode_image(image), instructions,
             source_language, target_language),
     }
-    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url))
+    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url, thinking_level))
     response = _post_with_rate_limit_retry(
         f"{base_url.rstrip('/')}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
@@ -1110,6 +1167,7 @@ def stream_translate_image(
     target_language: str = "ar",
     report: dict | None = None,
     reasoning_enabled: bool = False,
+    thinking_level: str | None = None,
 ) -> Iterator[str]:
     """Yield OpenAI-compatible vision response deltas as they arrive."""
     payload: dict = {
@@ -1124,7 +1182,7 @@ def stream_translate_image(
             encode_image(image), instructions,
             source_language, target_language),
     }
-    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url))
+    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url, thinking_level))
     base = base_url.rstrip("/")
     response = _post_stream(payload, base, api_key, TRANSLATION_TIMEOUT)
     if report is not None:
@@ -1210,17 +1268,18 @@ def chat(
     model: str,
     system_prompt: str,
     reasoning_enabled: bool = False,
+    thinking_level: str | None = None,
 ) -> str:
     payload: dict = {
         "model": model,
         "temperature": 0.3,
-        "max_tokens": 2048,
+        "max_tokens": 2048 + _thinking_headroom(model, thinking_level),
         "messages": [
             {"role": "system", "content": system_prompt},
             *messages,
         ],
     }
-    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url))
+    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url, thinking_level))
     response = requests.post(
         f"{base_url.rstrip('/')}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
@@ -1258,6 +1317,7 @@ def stream_chat(
     model: str,
     system_prompt: str,
     reasoning_enabled: bool = False,
+    thinking_level: str | None = None,
 ) -> Iterator[str]:
     """Yield complete OpenAI-compatible chat replies as deltas arrive."""
     if not messages or messages[-1].get("role") != "user":
@@ -1267,7 +1327,8 @@ def stream_chat(
         "model": model,
         "temperature": 0.3,
         "max_tokens": max(
-            8192, output_token_budget(user_text, minimum=4096)),
+            8192, output_token_budget(user_text, minimum=4096))
+        + _thinking_headroom(model, thinking_level),
         "stream": True,
         "stream_options": {"include_usage": True},
         "messages": [
@@ -1275,7 +1336,7 @@ def stream_chat(
             *messages,
         ],
     }
-    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url))
+    payload.update(_reasoning_parameters(model, reasoning_enabled, base_url, thinking_level))
     response = _post_stream(payload, base_url.rstrip("/"), api_key,
                             TRANSLATION_TIMEOUT)
     received_text = False

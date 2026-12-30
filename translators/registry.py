@@ -7,6 +7,8 @@ protocol, so users can add any number of services without new fixed key fields.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
@@ -197,6 +199,208 @@ def provider_of(model: str) -> str:
     if m.lower().startswith("gemini"):
         return "gemini"
     return CUSTOM
+
+
+THINKING_LEVELS = ("minimal", "low", "medium", "high")
+THINKING_LEVELS_EXTENDED = (*THINKING_LEVELS, "xhigh")
+
+_thinking_level_var: ContextVar[str] = ContextVar(
+    "capio_thinking_level", default="")
+
+
+def current_thinking_level() -> str:
+    return _thinking_level_var.get()
+
+
+@contextmanager
+def thinking_level_context(settings: dict | None):
+    """Carry the settings thinking level into provider request builders."""
+    level = str((settings or {}).get("thinking_level", "") or "")
+    level = level.strip().casefold()
+    if level not in THINKING_LEVELS_EXTENDED:
+        level = ""
+    token = _thinking_level_var.set(level)
+    try:
+        yield
+    finally:
+        _thinking_level_var.reset(token)
+
+
+# Per-model thinking support reported by provider model catalogues
+# (Gemini's native ``thinking: true`` flag, OpenAI-compatible
+# supported_parameters / reasoning effort lists). Recorded levels win
+# over the name heuristics below, so the picker shows exactly what the
+# provider advertises for each model — including no row at all.
+_MODEL_THINKING_LEVELS: dict[str, tuple[str, ...]] = {}
+
+
+def _bare_model_id(model: str) -> str:
+    bare = (model or "").strip()
+    if bare.startswith(CUSTOM_PROVIDER_PREFIX):
+        _, bare = _custom_parts(bare)
+    for prefix in (FLM_PREFIX, GROQ_PREFIX, CF_PREFIX, MISTRAL_PREFIX):
+        if bare.startswith(prefix):
+            bare = bare[len(prefix):]
+            break
+    return bare.casefold().removeprefix("models/")
+
+
+def record_model_thinking_levels(
+    model: str, levels: tuple[str, ...] | list[str] | None,
+) -> None:
+    if levels is None:
+        return
+    key = _bare_model_id(model)
+    if key:
+        _MODEL_THINKING_LEVELS[key] = tuple(levels)
+
+
+def record_compat_model_thinking(model_id: str, entry: dict) -> None:
+    """Record thinking support from one OpenAI-compatible /models object.
+
+    Only an explicit effort list (or an explicit boolean) is recorded.
+    A bare ``supported_parameters`` entry merely containing
+    ``reasoning_effort`` says nothing about which efforts the model
+    accepts, and many gateways list it for every model — recording the
+    full scale from that made every model look identical.
+    """
+    if not isinstance(entry, dict):
+        return
+    levels: tuple[str, ...] | None = None
+    for container in (entry.get("reasoning"), entry.get("thinking")):
+        if isinstance(container, dict):
+            for key in (
+                "supported_efforts", "efforts", "levels", "supported_levels",
+            ):
+                values = container.get(key)
+                if isinstance(values, (list, tuple)):
+                    levels = tuple(
+                        str(v).strip().casefold() for v in values
+                        if str(v).strip().casefold() in THINKING_LEVELS_EXTENDED
+                    )
+                    break
+        if levels is not None:
+            break
+    if levels is None and isinstance(entry.get("thinking"), bool):
+        levels = THINKING_LEVELS_EXTENDED if entry["thinking"] else ()
+    if levels is not None:
+        record_model_thinking_levels(model_id, levels)
+
+
+# Per-model thinking levels as documented by Google (the same sets the
+# AI Studio picker offers): they are NOT uniform across Gemini 3/4 —
+# Pro models reject MINIMAL, only Helium/Neon/Hydrogen accept XHIGH,
+# and 2.5 models take budgets instead of levels. Ordered most-specific
+# first.
+_GEMINI_THINKING_TABLE: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("gemini-robotics-er-2", THINKING_LEVELS),
+    ("gemini-3.1-flash-lite-image", ("minimal", "high")),
+    ("gemini-3.1-flash-image", ("minimal", "high")),
+    ("gemini-3-pro-image", ("high",)),
+    ("gemini-3.1-pro", ("low", "medium", "high")),
+    ("gemini-3-pro", ("low", "high")),
+    ("gemini-3.8-flash", ("low", "medium", "high")),
+    ("gemini-3.7-flash", ("low", "medium", "high")),
+    ("gemini-3.6-flash", THINKING_LEVELS),
+    ("gemini-3.5-flash-lite", THINKING_LEVELS),
+    ("gemini-3.5-flash", THINKING_LEVELS),
+    ("gemini-3.1-flash-lite", THINKING_LEVELS),
+    ("gemini-3-flash", THINKING_LEVELS),
+    ("gemini-4-argon", ("low", "medium", "high")),
+    ("gemini-4-carbon", ("low", "medium", "high")),
+    ("gemini-2.5-flash-lite", THINKING_LEVELS),
+    ("gemini-2.5-flash", THINKING_LEVELS),
+    ("gemini-2.5-pro", THINKING_LEVELS),
+    ("gemini-2.5", THINKING_LEVELS),
+    ("gemini-3", ("low", "medium", "high")),
+    ("gemini-4", ("low", "medium", "high")),
+)
+
+
+def _gemini_thinking_levels(name: str) -> tuple[str, ...] | None:
+    """Documented levels for a bare Gemini-family name, else ``None``."""
+    if "helium" in name:
+        return THINKING_LEVELS_EXTENDED
+    if "neon" in name or "hydrogen" in name:
+        return ("low", "medium", "high", "xhigh")
+    for prefix, levels in _GEMINI_THINKING_TABLE:
+        if name.startswith(prefix):
+            return levels
+    return None
+
+
+def clamp_thinking_level(
+    level: str, supported: tuple[str, ...],
+) -> str:
+    """Nearest rung of ``supported`` at or above ``level``.
+
+    A level saved while another model was selected must never be sent
+    verbatim to a model that rejects it (e.g. MINIMAL to a Pro model).
+    """
+    if not supported or level in supported:
+        return level
+    if level == "xhigh":
+        return supported[-1]
+    if level == "minimal":
+        return supported[0]
+    ladder = ("minimal", "low", "medium", "high", "xhigh")
+    if level not in ladder:
+        return level
+    return next(
+        (cand for cand in ladder[ladder.index(level):] if cand in supported),
+        supported[-1],
+    )
+
+
+def thinking_levels_for(
+    model: str, settings: dict | None = None,
+) -> tuple[str, ...]:
+    """Thinking levels a model accepts, or ``()`` when it has none.
+
+    Provider-reported levels (see ``record_model_thinking_levels``) win;
+    detection otherwise falls back to model family: Gemini 3/4 (and 2.5
+    via budgets) speak thinking levels natively; custom providers with
+    reasoning enabled and known reasoning families accept the extended
+    effort scale.
+    """
+    bare_name = _bare_model_id(model)
+    # Documented Gemini levels are authoritative for every Gemini model
+    # however it is reached (native key, Google custom provider, or a
+    # gateway) — they must beat the reasoning checkbox and any recorded
+    # catalogue data, or every Gemini model collapses to one list.
+    gemini_levels = _gemini_thinking_levels(bare_name)
+    if gemini_levels is not None:
+        return gemini_levels
+    recorded = _MODEL_THINKING_LEVELS.get(bare_name)
+    if recorded is not None:
+        return recorded
+    entry = (
+        _find_custom_provider(settings, model)
+        if isinstance(settings, dict) else None
+    )
+    if entry is not None:
+        _, bare = _custom_parts(model)
+        bare = bare or str(entry.get("model", "")).strip()
+        base = str(entry.get("base_url", "")).casefold()
+        name = bare.casefold().removeprefix("models/")
+        if "generativelanguage" in base:
+            # A Google model outside the table (e.g. Gemini 2.0) has no
+            # thinking levels at all, whatever the checkbox says.
+            return _gemini_thinking_levels(name) or ()
+        if entry.get("reasoning_enabled"):
+            return THINKING_LEVELS_EXTENDED
+        if any(hint in name for hint in ("thinking", "reason", "qwq")):
+            return THINKING_LEVELS_EXTENDED
+        return ()
+    name = bare_name
+    if "gpt-oss" in name:
+        return ("low", "medium", "high")
+    if (
+        any(hint in name for hint in ("thinking", "reason", "qwq"))
+        or name.startswith(("o1", "o3", "o4"))
+    ):
+        return THINKING_LEVELS_EXTENDED
+    return ()
 
 
 def provider_creds(provider: str, settings: dict) -> tuple[str, str]:

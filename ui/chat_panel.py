@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from bisect import bisect_right
 import re
+import time
 import unicodedata
 from collections.abc import Callable
 
@@ -245,6 +246,8 @@ class ChatPanel(QWidget):
         # Set by the reader window: invoked when this panel (re)starts
         # playback so popup/successive voices stop instead of overlapping.
         self._speech_started_callback = None
+        self._duration_callback = None
+        self._request_started_at: float | None = None
         self._speech_stream_server: AudioStreamServer | None = None
         self._speech_playing_stream = False
         self._speech_stream_end_pending = False
@@ -1634,6 +1637,7 @@ class ChatPanel(QWidget):
         self._streaming_active = True
         self._streaming_final_answer = None
         settings = dict(self._settings_provider())
+        self._request_started_at = time.perf_counter()
         worker = ChatWorker(
             self._messages, settings, "", self._translation_context)
         worker.setParent(self)
@@ -1648,6 +1652,14 @@ class ChatPanel(QWidget):
     def _on_reply(self, answer: str) -> None:
         if self.sender() is not self._worker:
             return
+        if self._request_started_at is not None:
+            elapsed = time.perf_counter() - self._request_started_at
+            self._request_started_at = None
+            if self._duration_callback is not None:
+                try:
+                    self._duration_callback(elapsed)
+                except Exception:
+                    pass
         self._stop_speech()
         self._streaming_response = answer
         self._streaming_final_answer = answer

@@ -187,6 +187,7 @@ DEFAULTS = {
     "provider_models": {},
     "api_key_providers": [],
     "model": DEFAULT_MODEL,
+    "thinking_level": "",
     "model_favorites": [],
     "custom_provider_model_favorites": [],
     "custom_provider_collapsed": {},
@@ -352,6 +353,12 @@ def _sanitize_custom_providers(raw) -> list[dict]:
             "enabled": enabled,
             "reasoning_enabled": reasoning_enabled,
             "vision_enabled": vision_enabled,
+            "thinking_level": (
+                str(item.get("thinking_level", "") or "").strip().casefold()
+                if str(item.get("thinking_level", "") or "").strip().casefold()
+                in {"minimal", "low", "medium", "high", "xhigh"}
+                else ""
+            ),
         })
     return out
 
@@ -615,6 +622,13 @@ def _load_unlocked() -> dict:
         MIN_CHAT_FONT_SIZE,
         min(MAX_CHAT_FONT_SIZE, chat_font_size),
     )
+    _thinking_level = str(merged.get("thinking_level", "") or "")
+    _thinking_level = _thinking_level.strip().casefold()
+    merged["thinking_level"] = (
+        _thinking_level
+        if _thinking_level in {"minimal", "low", "medium", "high", "xhigh"}
+        else ""
+    )
     # A saved model that cannot answer any more must not stay selected: it
     # would fail on every selection with a badge the user cannot act on.
     #
@@ -849,7 +863,7 @@ def update_custom_provider(settings: dict, provider_id: str, **kwargs) -> bool:
     providers = _sanitize_custom_providers(settings.get("custom_providers"))
     for p in providers:
         if p["id"] == provider_id:
-            for k in ("name", "base_url", "api_key", "model", "models", "enabled", "reasoning_enabled", "vision_enabled"):
+            for k in ("name", "base_url", "api_key", "model", "models", "enabled", "reasoning_enabled", "vision_enabled", "thinking_level"):
                 if k in kwargs:
                     if k in ("enabled", "reasoning_enabled", "vision_enabled"):
                         p[k] = bool(kwargs[k])

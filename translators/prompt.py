@@ -414,12 +414,19 @@ def user_prompt(
         target = LANGUAGE_NAMES.get(target_language, "Arabic")
         source = LANGUAGE_NAMES.get(source_language, "the detected source language")
         music = music_domain_rules() if is_music_context(text) else ""
-        math = "" if is_music_context(text) else f"{MATH_LATEX_RULES} "
-        return (
-            f"Translate this passage from {source} into {target}. Follow the system's "
-            f"translation and layout rules. {output_script_rule(target_language)} "
-            f"{math}{music}\n\nSource passage:\n{text}"
-        )
+        # Keep this lean: every adapter pairs it with system_instructions(),
+        # which already carries the layout and mathematics rules
+        # (GENERAL_DOMAIN_RULES). Repeating the mathematics block here made
+        # gemini-4-helium at Minimal take ~50s on a short paragraph while
+        # the same text with a plain wrapper took ~4s (measured live);
+        # only the CAPIO-MUSIC token rules, absent from the system prompt,
+        # are added, and only for clearly musical passages.
+        parts = [
+            f"Translate this passage from {source} into {target}.",
+            output_script_rule(target_language),
+            music,
+        ]
+        return " ".join(part for part in parts if part) + f"\n\nSource passage:\n{text}"
     source = LANGUAGE_NAMES.get(source_language, "the automatically detected language")
     target = LANGUAGE_NAMES.get(target_language, "Arabic")
     if source_language == "auto":

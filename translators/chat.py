@@ -78,6 +78,16 @@ def reply(
     source_text: str,
     translated_text: str,
 ) -> str:
+    with registry.thinking_level_context(settings):
+        return _reply_impl(messages, settings, source_text, translated_text)
+
+
+def _reply_impl(
+    messages: list[dict[str, str]],
+    settings: dict,
+    source_text: str,
+    translated_text: str,
+) -> str:
     """Reply using the selected model; failures never silently change models."""
     from config.settings import resolve_model
 
@@ -139,7 +149,7 @@ def reply(
             raise RuntimeError("Custom provider is incomplete — fill Base URL, API Key and Model in Settings.")
         entry = registry.get_custom_provider(settings, model)
         reasoning = bool(entry.get("reasoning_enabled")) if entry else False
-        return openai_compat.chat(conversation, base, key, provider_model, system, reasoning_enabled=reasoning)
+        return openai_compat.chat(conversation, base, key, provider_model, system, reasoning_enabled=reasoning, thinking_level=(str(entry.get("thinking_level", "") or "") or None) if entry else None)
 
     base = (settings.get("openai_base") or "").strip()
     key = (settings.get("openai_key") or "").strip()
@@ -151,6 +161,17 @@ def reply(
 
 
 def reply_stream(
+    messages: list[dict[str, str]],
+    settings: dict,
+    source_text: str,
+    translated_text: str,
+) -> Iterator[str]:
+    with registry.thinking_level_context(settings):
+        yield from _reply_stream_impl(
+            messages, settings, source_text, translated_text)
+
+
+def _reply_stream_impl(
     messages: list[dict[str, str]],
     settings: dict,
     source_text: str,
@@ -227,7 +248,10 @@ def reply_stream(
         reasoning = bool(entry.get("reasoning_enabled")) if entry else False
         yield from openai_compat.stream_chat(
             conversation, base, key, provider_model, system,
-            reasoning_enabled=reasoning)
+            reasoning_enabled=reasoning,
+            thinking_level=(
+                str(entry.get("thinking_level", "") or "") or None
+            ) if entry else None)
         return
 
     base = (settings.get("openai_base") or "").strip()

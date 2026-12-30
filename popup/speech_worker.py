@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import tempfile
 import threading
@@ -87,6 +88,358 @@ def _install_language_aware_ssml() -> None:
 
 
 _install_language_aware_ssml()
+
+
+# ---------------------------------------------------------------------------
+# Pooled Edge TTS connection.
+#
+# The library opens a fresh TLS/WebSocket connection for every request
+# chunk (~0.75 s of handshake measured locally), which dominated the
+# click-to-first-sound delay. The service accepts several sequential
+# turns on one connection, so _PooledCommunicate (installed over the
+# library class below) reuses a single warm websocket owned by a
+# dedicated loop thread, processing synthesis jobs one at a time and
+# transparently reconnecting once when a reused connection has gone
+# stale. Tests that patch edge_tts.Communicate keep working unchanged:
+# they replace this class on the module just like the library's.
+# ---------------------------------------------------------------------------
+
+class _PooledEdgeJob:
+    __slots__ = (
+        "text", "voice", "rate", "boundary", "language",
+        "queue", "cancel", "sent_audio",
+    )
+
+    def __init__(self, text, voice, rate, boundary, language):
+        self.text = text
+        self.voice = voice
+        self.rate = rate
+        self.boundary = boundary
+        self.language = language
+        self.queue: queue.Queue = queue.Queue()
+        self.cancel = threading.Event()
+        self.sent_audio = False
+
+
+def _next_job_item(job: _PooledEdgeJob):
+    while True:
+        try:
+            return job.queue.get(timeout=0.05)
+        except queue.Empty:
+            if job.cancel.is_set():
+                return ("done", None)
+
+
+class _EdgeConnectionPool:
+    _IDLE_SECONDS = 300.0
+
+    def __init__(self):
+        self._loop = None
+        self._thread = None
+        self._started = threading.Event()
+        self._lock = threading.Lock()
+        self._queue = None
+        self._ws = None
+        self._session = None
+        self._last_used = 0.0
+
+    def submit(self, job: _PooledEdgeJob) -> None:
+        self._ensure_thread()
+        self._loop.call_soon_threadsafe(self._queue.put_nowait, job)
+
+    def _ensure_thread(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._started.clear()
+            self._thread = threading.Thread(
+                target=self._run_loop, name="edge-tts-pool", daemon=True)
+            self._thread.start()
+        if not self._started.wait(timeout=5):
+            raise RuntimeError("Edge TTS connection pool failed to start")
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        self._loop = loop
+        asyncio.set_event_loop(loop)
+        self._queue = asyncio.Queue()
+        loop.create_task(self._consume())
+        self._started.set()
+        loop.run_forever()
+
+    async def _consume(self) -> None:
+        while True:
+            job = await self._queue.get()
+            try:
+                await self._handle(job)
+            except Exception as exc:
+                # _handle reports failures through the job queue; forward
+                # anything escaping it too so a consumer never hangs.
+                try:
+                    job.queue.put(("error", exc))
+                except Exception:
+                    pass
+            finally:
+                self._queue.task_done()
+
+    async def _close_ws(self) -> None:
+        ws, session = self._ws, self._session
+        self._ws = None
+        self._session = None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass
+
+    async def _ensure_ws(self):
+        if (
+            self._ws is not None
+            and not self._ws.closed
+            and (time.monotonic() - self._last_used) < self._IDLE_SECONDS
+        ):
+            return self._ws, False
+        await self._close_ws()
+        import aiohttp
+        comm = edge_tts_communicate
+        session = aiohttp.ClientSession(
+            trust_env=True,
+            timeout=aiohttp.ClientTimeout(
+                total=None, sock_connect=10, sock_read=60),
+        )
+        url = (
+            f"{comm.WSS_URL}&ConnectionId={comm.connect_id()}"
+            f"&Sec-MS-GEC={comm.DRM.generate_sec_ms_gec()}"
+            f"&Sec-MS-GEC-Version={comm.SEC_MS_GEC_VERSION}"
+        )
+        try:
+            ws = await session.ws_connect(
+                url, compress=15,
+                headers=comm.DRM.headers_with_muid(comm.WSS_HEADERS),
+                ssl=comm._SSL_CTX,
+            )
+        except Exception:
+            await session.close()
+            raise
+        self._session = session
+        self._ws = ws
+        self._last_used = time.monotonic()
+        return ws, True
+
+    async def _handle(self, job: _PooledEdgeJob) -> None:
+        for attempt in range(2):
+            fresh = False
+            try:
+                ws, fresh = await self._ensure_ws()
+                await self._run_turn(ws, job)
+                return
+            except Exception as exc:
+                if job.cancel.is_set():
+                    job.queue.put(("done", None))
+                    return
+                await self._close_ws()
+                if attempt == 0 and not fresh and not job.sent_audio:
+                    continue  # stale reused connection: reconnect once
+                job.queue.put(("error", exc))
+                return
+
+    async def _run_turn(self, ws, job: _PooledEdgeJob) -> None:
+        import aiohttp
+        comm = edge_tts_communicate
+        language_token = None
+        if job.language is not None:
+            language_token = _EDGE_TTS_LANGUAGE.set(job.language)
+        try:
+            word_boundary = job.boundary == "WordBoundary"
+            wd = "true" if word_boundary else "false"
+            sq = "false" if word_boundary else "true"
+            await ws.send_str(
+                f"X-Timestamp:{comm.date_to_string()}\r\n"
+                "Content-Type:application/json; charset=utf-8\r\n"
+                "Path:speech.config\r\n\r\n"
+                '{"context":{"synthesis":{"audio":{"metadataoptions":{'
+                f'"sentenceBoundaryEnabled":"{sq}","wordBoundaryEnabled":"{wd}"'
+                "},"
+                '"outputFormat":"audio-24khz-48kbitrate-mono-mp3"'
+                "}}}}\r\n"
+            )
+            config = comm.TTSConfig(
+                job.voice, job.rate, "+0%", "+0Hz", job.boundary)
+            await ws.send_str(comm.ssml_headers_plus_data(
+                comm.connect_id(), comm.date_to_string(),
+                comm.mkssml(config, job.text)))
+            audio_received = False
+            async for received in ws:
+                if received.type == aiohttp.WSMsgType.TEXT:
+                    encoded = received.data.encode("utf-8")
+                    parameters, data = comm.get_headers_and_data(
+                        encoded, encoded.find(b"\r\n\r\n"))
+                    path = parameters.get(b"Path")
+                    if path == b"audio.metadata":
+                        if not job.cancel.is_set():
+                            for meta in json.loads(data)["Metadata"]:
+                                if meta["Type"] in (
+                                    "WordBoundary", "SentenceBoundary",
+                                ):
+                                    job.queue.put(("chunk", {
+                                        "type": meta["Type"],
+                                        "offset": meta["Data"]["Offset"],
+                                        "duration": meta["Data"]["Duration"],
+                                        "text": comm.unescape(
+                                            meta["Data"]["text"]["Text"]),
+                                    }))
+                                elif meta["Type"] != "SessionEnd":
+                                    raise RuntimeError(
+                                        f"Unknown metadata type: {meta['Type']}")
+                    elif path == b"turn.end":
+                        break
+                    elif path not in (b"response", b"turn.start"):
+                        raise RuntimeError(
+                            f"Unknown path received: {path!r}")
+                elif received.type == aiohttp.WSMsgType.BINARY:
+                    if len(received.data) < 2:
+                        raise RuntimeError("short binary message")
+                    header_length = int.from_bytes(
+                        received.data[:2], "big")
+                    parameters, data = comm.get_headers_and_data(
+                        received.data, header_length)
+                    if parameters.get(b"Path") != b"audio":
+                        raise RuntimeError("unexpected binary path")
+                    content_type = parameters.get(b"Content-Type")
+                    if content_type not in (b"audio/mpeg", None):
+                        raise RuntimeError("unexpected audio content type")
+                    if content_type is None and len(data) == 0:
+                        continue
+                    if len(data) == 0:
+                        raise RuntimeError("missing audio data")
+                    audio_received = True
+                    job.sent_audio = True
+                    if not job.cancel.is_set():
+                        job.queue.put(
+                            ("chunk", {"type": "audio", "data": data}))
+                elif received.type == aiohttp.WSMsgType.ERROR:
+                    raise RuntimeError(
+                        received.data if received.data else "websocket error")
+            else:
+                if not job.cancel.is_set():
+                    raise ConnectionError(
+                        "Edge TTS connection closed mid-request")
+            self._last_used = time.monotonic()
+            if job.cancel.is_set():
+                job.queue.put(("done", None))
+            elif not audio_received:
+                job.queue.put(("error", RuntimeError(
+                    "No audio was received. Please verify that your "
+                    "parameters are correct.")))
+            else:
+                job.queue.put(("done", None))
+        finally:
+            if language_token is not None:
+                _EDGE_TTS_LANGUAGE.reset(language_token)
+
+
+_EDGE_POOL = _EdgeConnectionPool()
+
+
+def warm_edge_tts_connection() -> None:
+    """Establish the pooled Edge TTS connection in the background.
+
+    Called once at real app startup so the first synthesis request does
+    not pay the ~0.75 s TLS/WebSocket handshake. Fire-and-forget: the
+    pool loop owns the connection and failures are ignored (the next
+    request simply reconnects).
+    """
+    pool = _EDGE_POOL
+
+    async def _warm() -> None:
+        try:
+            await pool._ensure_ws()
+        except Exception:
+            pass
+
+    pool._ensure_thread()
+    pool._loop.call_soon_threadsafe(pool._loop.create_task, _warm())
+
+
+class _PooledCommunicate:
+    """Drop-in replacement for edge_tts.Communicate over the pooled socket."""
+
+    def __init__(
+        self, text, voice="en-US-AriaNeural", *, rate="+0%", volume="+0%",
+        pitch="+0Hz", boundary="SentenceBoundary", connector=None,
+        proxy=None, connect_timeout=10, receive_timeout=60,
+    ):
+        if not isinstance(text, str):
+            raise TypeError("text must be str")
+        comm = edge_tts_communicate
+        self.tts_config = comm.TTSConfig(voice, rate, volume, pitch, boundary)
+        self.texts = comm.split_text_by_byte_length(
+            comm.escape(comm.remove_incompatible_characters(text)), 4096)
+        self._voice = voice
+        self._rate = rate
+        self._boundary = boundary
+        self.state = {
+            "partial_text": b"",
+            "offset_compensation": 0,
+            "last_duration_offset": 0,
+            "stream_was_called": False,
+            "chunk_audio_bytes": 0,
+            "cumulative_audio_bytes": 0,
+        }
+
+    async def stream(self):
+        if self.state["stream_was_called"]:
+            raise RuntimeError("stream can only be called once.")
+        self.state["stream_was_called"] = True
+        compensation = 0
+        cumulative_bytes = 0
+        for part in self.texts:
+            job = _PooledEdgeJob(
+                part, self._voice, self._rate, self._boundary,
+                _EDGE_TTS_LANGUAGE.get())
+            _EDGE_POOL.submit(job)
+            part_bytes = 0
+            try:
+                while True:
+                    kind, payload = await asyncio.to_thread(
+                        _next_job_item, job)
+                    if kind == "done":
+                        break
+                    if kind == "error":
+                        raise payload
+                    chunk = payload
+                    if chunk["type"] == "audio":
+                        part_bytes += len(chunk["data"])
+                    elif "offset" in chunk:
+                        chunk = dict(chunk)
+                        chunk["offset"] += compensation
+                    yield chunk
+            finally:
+                job.cancel.set()
+            cumulative_bytes += part_bytes
+            compensation = cumulative_bytes * 8 * 10_000_000 // 48_000
+
+
+def _install_pooled_communicate() -> None:
+    module = globals().get("edge_tts_communicate")
+    if module is None or getattr(module, "_capio_pooled", False):
+        return
+    if getattr(module, "Communicate", None) is None:
+        return
+    module.Communicate = _PooledCommunicate
+    try:
+        edge_tts.Communicate = _PooledCommunicate
+    except Exception:
+        pass
+    module._capio_pooled = True
+
+
+_install_pooled_communicate()
 
 
 def _safe_speech_error(error: Exception) -> str:

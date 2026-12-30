@@ -14,6 +14,97 @@ from .prompt import (
     output_token_budget, system_instructions, request_user_prompt,
 )
 from .vision import image_system_instructions, image_translation_prompt
+from .registry import (
+    clamp_thinking_level, current_thinking_level,
+    record_model_thinking_levels, thinking_levels_for,
+)
+
+
+def _resolved_thinking_level(model: str, level: str | None = None) -> str:
+    """The level this model will actually be sent, or "" if none applies.
+
+    Clamps a stale/inapplicable level to the nearest rung this model
+    accepts (e.g. minimal on a Pro model becomes low), so a saved level
+    from another model can never 400 the request. Unsupported families
+    resolve to "" so their requests stay byte-identical to before.
+    """
+    if level is None:
+        level = current_thinking_level()
+    level = (level or "").strip().casefold()
+    if level not in {"minimal", "low", "medium", "high", "xhigh"}:
+        return ""
+    name = (model or "").strip().casefold().removeprefix("models/")
+    supported = thinking_levels_for(name, None) if name.startswith(
+        ("gemini-", "helium", "neon", "hydrogen")) else ()
+    if not supported:
+        return ""
+    return clamp_thinking_level(level, supported)
+
+
+# Thinking happens before the first visible token, so a request at a
+# high level routinely needs longer than the plain 12s read timeout
+# just to start (measured live: gemini-3.5-flash-lite at high spent
+# 1,489 thought tokens / ~8s on one paragraph, and timed out at 12s
+# with the app's longer system prompt). The timeout grows with the
+# requested level; with no level it is exactly the historical value.
+_THINKING_TIMEOUTS = {
+    "minimal": 30, "low": 30, "medium": 60, "high": 120, "xhigh": 120,
+}
+# Thought tokens count against maxOutputTokens on Gemini, so a high
+# level can starve the actual translation of its budget and end with
+# MAX_TOKENS. Reserve headroom proportional to the level; no level
+# means no change.
+_THINKING_HEADROOM = {
+    "minimal": 0, "low": 1024, "medium": 4096, "high": 8192, "xhigh": 8192,
+}
+
+
+def _thinking_timeout(
+    model: str, base: int | None = None, level: str | None = None,
+) -> int:
+    # TIMEOUT is defined below this helper; resolve it at call time.
+    if base is None:
+        base = TIMEOUT
+    resolved = _resolved_thinking_level(model, level)
+    return max(base, _THINKING_TIMEOUTS.get(resolved, 0))
+
+
+def _thinking_output_budget(
+    model: str, base: int, level: str | None = None,
+) -> int:
+    resolved = _resolved_thinking_level(model, level)
+    return base + _THINKING_HEADROOM.get(resolved, 0)
+
+
+def _thinking_config(model: str, level: str | None = None) -> dict:
+    """generationConfig fragment for the requested thinking level.
+
+    Gemini 3/4 take a thinkingLevel enum; Gemini 2.5 takes an integer
+    thinkingBudget (high maps to dynamic). Unsupported families get no
+    field at all, so their requests stay byte-identical to before.
+    """
+    level = _resolved_thinking_level(model, level)
+    if not level:
+        return {}
+    name = (model or "").strip().casefold().removeprefix("models/")
+    if name.startswith("gemini-2.5"):
+        if "pro" in name:
+            budgets = {
+                "minimal": 128, "low": 2048, "medium": 8192,
+                "high": -1, "xhigh": -1,
+            }
+        elif "flash-lite" in name:
+            budgets = {
+                "minimal": 0, "low": 512, "medium": 4096,
+                "high": 24576, "xhigh": 24576,
+            }
+        else:
+            budgets = {
+                "minimal": 0, "low": 2048, "medium": 8192,
+                "high": 24576, "xhigh": 24576,
+            }
+        return {"thinkingConfig": {"thinkingBudget": budgets[level]}}
+    return {"thinkingConfig": {"thinkingLevel": level}}
 
 TIMEOUT = 12
 IMAGE_TIMEOUT = 45
@@ -118,6 +209,15 @@ def _fetch(api_key: str, timeout: int) -> list[str]:
     models: list[str] = []
     for m in r.json().get("models", []):
         name = str(m.get("name", "")).split("/")[-1]
+        # Authoritative per-model thinking support for the picker: the
+        # native catalogue flags thinking-capable models with
+        # ``thinking: true`` (Gemini 3/4 speak thinkingLevel, 2.5 budgets).
+        if name.lower().startswith("gemini-"):
+            if m.get("thinking") is True:
+                record_model_thinking_levels(
+                    name, thinking_levels_for(name, None) or ())
+            else:
+                record_model_thinking_levels(name, ())
         methods = m.get("supportedGenerationMethods") or []
         if not name or "generateContent" not in methods:
             continue
@@ -191,10 +291,11 @@ def translate(
             text, source_language, target_language)}]}],
         "generationConfig": {
             "temperature": 0.3,
-            "maxOutputTokens": output_token_budget(
-                text, minimum=TEXT_MIN_OUTPUT_TOKENS),
+            "maxOutputTokens": _thinking_output_budget(model, output_token_budget(
+                text, minimum=TEXT_MIN_OUTPUT_TOKENS)),
         },
     }
+    payload["generationConfig"].update(_thinking_config(model))
 
     last: Exception | None = None
     attempts_used = 0
@@ -204,7 +305,7 @@ def translate(
         attempts_used = attempt + 1
         try:
             r = requests.post(url, headers=_auth(api_key), json=payload,
-                            timeout=TIMEOUT)
+                            timeout=_thinking_timeout(model))
         except requests.RequestException as e:
             # Already slow (connect/read timeout): retrying would compound it.
             # A dropped connection is different: it failed fast and the next
@@ -245,10 +346,11 @@ def stream_translate(
             text, source_language, target_language)}]}],
         "generationConfig": {
             "temperature": 0.3,
-            "maxOutputTokens": output_token_budget(
-                text, minimum=TEXT_MIN_OUTPUT_TOKENS),
+            "maxOutputTokens": _thinking_output_budget(model, output_token_budget(
+                text, minimum=TEXT_MIN_OUTPUT_TOKENS)),
         },
     }
+    payload["generationConfig"].update(_thinking_config(model))
 
     last: Exception | None = None
     attempts_used = 0
@@ -259,7 +361,7 @@ def stream_translate(
         try:
             response = requests.post(
                 url, headers=_auth(api_key), json=payload,
-                timeout=TIMEOUT, stream=True)
+                timeout=_thinking_timeout(model), stream=True)
         except requests.RequestException as error:
             last = error
             if _is_transient_connection_error(error):
@@ -370,6 +472,7 @@ def translate_image(
             "maxOutputTokens": IMAGE_MAX_OUTPUT_TOKENS,
         },
     }
+    payload["generationConfig"].update(_thinking_config(model))
 
     last: Exception | None = None
     attempts_used = 0
@@ -379,7 +482,8 @@ def translate_image(
         attempts_used = attempt + 1
         try:
             response = requests.post(
-                url, headers=_auth(api_key), json=payload, timeout=IMAGE_TIMEOUT)
+                url, headers=_auth(api_key), json=payload,
+                timeout=_thinking_timeout(model, IMAGE_TIMEOUT))
         except requests.RequestException as error:
             last = error
             if _is_transient_connection_error(error):
@@ -435,6 +539,7 @@ def stream_translate_image(
             "maxOutputTokens": IMAGE_MAX_OUTPUT_TOKENS,
         },
     }
+    payload["generationConfig"].update(_thinking_config(model))
     url = f"{API_ROOT}/models/{model}:streamGenerateContent?alt=sse"
     last: Exception | None = None
     attempts_used = 0
@@ -445,7 +550,7 @@ def stream_translate_image(
         try:
             response = requests.post(
                 url, headers=_auth(api_key), json=payload,
-                timeout=IMAGE_TIMEOUT, stream=True)
+                timeout=_thinking_timeout(model, IMAGE_TIMEOUT), stream=True)
         except requests.RequestException as error:
             last = error
             if _is_transient_connection_error(error):
@@ -599,15 +704,19 @@ def chat(
     payload = {
         "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048},
+        "generationConfig": {
+            "temperature": 0.3,
+            "maxOutputTokens": _thinking_output_budget(model, 2048),
+        },
     }
+    payload["generationConfig"].update(_thinking_config(model))
     if use_google_search:
         payload["tools"] = [{"google_search": {}}]
     response = requests.post(
         f"{API_ROOT}/models/{model}:generateContent",
         headers=_auth(api_key),
         json=payload,
-        timeout=TIMEOUT,
+        timeout=_thinking_timeout(model),
     )
     if use_google_search:
         _raise_search_quota_error(response)
@@ -641,16 +750,17 @@ def stream_chat(
         "contents": contents,
         "generationConfig": {
             "temperature": 0.3,
-            "maxOutputTokens": 8192,
+            "maxOutputTokens": _thinking_output_budget(model, 8192),
         },
     }
+    payload["generationConfig"].update(_thinking_config(model))
     if use_google_search:
         payload["tools"] = [{"google_search": {}}]
     response = requests.post(
         f"{API_ROOT}/models/{model}:streamGenerateContent?alt=sse",
         headers=_auth(api_key),
         json=payload,
-        timeout=TIMEOUT,
+        timeout=_thinking_timeout(model),
         stream=True,
     )
     if use_google_search:

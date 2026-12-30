@@ -799,6 +799,7 @@ class MainWindow(QMainWindow):
         self._chat_dock_size_initialized = False
         self._chat_title_bar: QWidget | None = None
         self._chat_close_button: QToolButton | None = None
+        self._chat_last_seconds: float | None = None
         self.popups: list[TranslatePopup] = []
         self._automatic_page_reading_book: BookView | None = None
         self._automatic_page_reading_popup: TranslatePopup | None = None
@@ -3850,6 +3851,24 @@ class MainWindow(QMainWindow):
                 badge = badge_label.text().strip()
             except RuntimeError:
                 badge = ""
+        # Mirror the popup badge's timing into the Chat title bar.
+        # The worker's translate_secs is the exact value the popup
+        # formats ("engine · 8.8s"); the badge text is the fallback for
+        # pre-translated pages whose worker is already gone.
+        secs = 0.0
+        worker = getattr(popup, "_worker", None)
+        if worker is not None:
+            try:
+                secs = float(worker.translate_secs or 0.0)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                secs = 0.0
+        if not secs and badge:
+            match = re.search(r"·\s*([0-9]+(?:\.[0-9]+)?)s\s*$", badge)
+            if match:
+                secs = float(match.group(1))
+        if secs > 0:
+            self._chat_last_seconds = secs
+            self._update_chat_model_label()
         self._chat_panel.show_translation(
             getattr(popup, "_source_text", "") or "", translated, badge)
 
@@ -3911,7 +3930,12 @@ class MainWindow(QMainWindow):
             title_layout.setSpacing(4)
             title = QLabel("Chat", self._chat_title_bar)
             title.setObjectName("chatDockTitle")
-            title_layout.addWidget(title, 1)
+            title_layout.addWidget(title)
+            self._chat_model_label = QLabel("", self._chat_title_bar)
+            self._chat_model_label.setObjectName("chatDockModelLabel")
+            self._chat_model_label.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            title_layout.addWidget(self._chat_model_label, 1)
             self._chat_close_button = QToolButton(self._chat_title_bar)
             self._chat_close_button.setObjectName("chatDockCloseButton")
             self._chat_close_button.setText("×")
@@ -3927,6 +3951,7 @@ class MainWindow(QMainWindow):
             # voice (and successive reading) instead of mixing two voices.
             self._chat_panel._speech_started_callback = (
                 lambda: self._stop_other_speech(None))
+            self._chat_panel._duration_callback = self._on_chat_duration
             self._chat_panel.transcript.refreshRequested.connect(
                 self._refresh_application)
             self._chat_panel.transcript.reopenRequested.connect(
@@ -3960,6 +3985,7 @@ class MainWindow(QMainWindow):
             self.addDockWidget(area, dock)
             self._chat_dock = dock
         self._apply_chat_theme()
+        self._update_chat_model_label()
         self._chat_panel.set_translation_context(next(
             (
                 popup._translation_text.strip()
@@ -4004,6 +4030,37 @@ class MainWindow(QMainWindow):
         if self.settings.get("chat_dock_open", False):
             self.chat_button.setChecked(True)
 
+    def _update_chat_model_label(self) -> None:
+        label = getattr(self, "_chat_model_label", None)
+        if label is None:
+            return
+        from translators import registry
+        model = resolve_model(self.settings)
+        try:
+            text = registry.custom_provider_label(model, self.settings)
+        except Exception:
+            text = model
+        level = str(self.settings.get("thinking_level", "") or "").strip()
+        if level:
+            text = f"{text} · {level}"
+        # Same tail the translation popup shows under its badge
+        # ("gemini-3.5-flash-lite · 8.8s"): how long the last
+        # translation / chat reply actually took.
+        seconds = getattr(self, "_chat_last_seconds", None)
+        if seconds:
+            text = f"{text} · {seconds:.1f}s"
+        label.setText(text)
+        label.setToolTip(text)
+
+    def _on_chat_duration(self, seconds: float) -> None:
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if seconds > 0:
+            self._chat_last_seconds = seconds
+            self._update_chat_model_label()
+
     def _apply_chat_theme(self) -> None:
         if (
             self._chat_panel is None
@@ -4031,6 +4088,14 @@ class MainWindow(QMainWindow):
             title_style = f"color: {colors['text']}; font-weight: 600;"
             if title.styleSheet() != title_style:
                 title.setStyleSheet(title_style)
+        model_label = self._chat_title_bar.findChild(
+            QLabel, "chatDockModelLabel")
+        if model_label is not None:
+            model_label_style = (
+                f"color: {colors['muted']}; font-size: 13px; "
+                "background: transparent; border: none;")
+            if model_label.styleSheet() != model_label_style:
+                model_label.setStyleSheet(model_label_style)
         close_button_style = (
             "QToolButton#chatDockCloseButton { "
             f"background-color: {colors['toolbar']}; color: {colors['muted']}; "
@@ -4071,6 +4136,7 @@ class MainWindow(QMainWindow):
                 self.settings = cur
                 if self._chat_panel is not None:
                     self._chat_panel.refresh_speech_settings()
+                self._update_chat_model_label()
                 self._sync_language_combos()
                 self._sync_selection_mode_button()
                 self._refresh_engine_label()
@@ -4604,6 +4670,17 @@ def main():
     win.activateWindow()
     # Background from here on: the janitor's first step is the cache prune.
     start_speech_cleanup(_lazy_prune_cache)
+
+    def _warm_tts() -> None:
+        try:
+            from popup.speech_worker import warm_edge_tts_connection
+            warm_edge_tts_connection()
+        except Exception:
+            pass
+
+    import threading
+
+    threading.Thread(target=_warm_tts, daemon=True).start()
     log.info("Capio started (frozen=%s)", getattr(sys, "frozen", False))
     log.info("Speech code fingerprint: %s", _speech_code_fingerprint())
     sys.exit(app.exec())
