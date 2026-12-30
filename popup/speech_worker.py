@@ -121,6 +121,10 @@ class _PooledEdgeJob:
         self.sent_audio = False
 
 
+class _PooledJobAborted(Exception):
+    """The job was cancelled mid-turn; the connection must be reset."""
+
+
 def _next_job_item(job: _PooledEdgeJob):
     while True:
         try:
@@ -188,7 +192,7 @@ class _EdgeConnectionPool:
         self._session = None
         if ws is not None:
             try:
-                await ws.close()
+                await asyncio.wait_for(ws.close(), timeout=3)
             except Exception:
                 pass
         if session is not None:
@@ -233,6 +237,11 @@ class _EdgeConnectionPool:
 
     async def _handle(self, job: _PooledEdgeJob) -> None:
         for attempt in range(2):
+            if job.cancel.is_set():
+                # Cancelled while queued (e.g. a speech prefetch the user
+                # just superseded by pressing Read aloud): never start it.
+                job.queue.put(("done", None))
+                return
             fresh = False
             try:
                 ws, fresh = await self._ensure_ws()
@@ -240,6 +249,13 @@ class _EdgeConnectionPool:
                 return
             except Exception as exc:
                 if job.cancel.is_set():
+                    # Aborted mid-turn: the connection state is unknown,
+                    # so reset it instead of draining the rest of a turn
+                    # nobody is listening to any more. That drain used to
+                    # stall the next (user-initiated) job for the whole
+                    # remainder of the cancelled part — seconds of dead
+                    # wait on a click that should start at once.
+                    await self._close_ws()
                     job.queue.put(("done", None))
                     return
                 await self._close_ws()
@@ -275,6 +291,8 @@ class _EdgeConnectionPool:
                 comm.mkssml(config, job.text)))
             audio_received = False
             async for received in ws:
+                if job.cancel.is_set():
+                    raise _PooledJobAborted()
                 if received.type == aiohttp.WSMsgType.TEXT:
                     encoded = received.data.encode("utf-8")
                     parameters, data = comm.get_headers_and_data(

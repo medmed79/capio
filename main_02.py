@@ -1427,6 +1427,18 @@ def main():
     w.show()
     w.raise_()
     w.activateWindow()
+    # "Open with CapioFloat" (Explorer / built .exe file associations):
+    # hand any document arguments to the reader, like dropping the file
+    # on the floating button does.
+    from reader.document_import import SUPPORTED_EXTENSIONS
+
+    documents = [
+        argument for argument in sys.argv[1:]
+        if Path(argument).suffix.lower() in SUPPORTED_EXTENSIONS
+        and Path(argument).exists()
+    ]
+    if documents:
+        w._open_in_reader(documents)
     # Background from here on: the janitor's first step imports speech_worker
     # and prunes the shared speech cache, off the startup path.
     start_speech_cleanup(_prune_shared_speech_cache)

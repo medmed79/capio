@@ -2651,6 +2651,11 @@ class ChatPanel(QWidget):
         self._speech_resume_message_start = self._speech_message_start
 
     def _stop_speech(self) -> None:
+        # A background prefetch synthesizes on the shared Edge connection:
+        # leaving it running makes a following Read Aloud wait for the
+        # rest of its current part (seconds). Starting/stopping speech
+        # here supersedes any prefetch, exactly like the popup does.
+        self._cancel_routed_speech_prefetch()
         self._capture_speech_resume_position()
         worker = self._speech_worker
         self._speech_active = False
