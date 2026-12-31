@@ -271,6 +271,17 @@ class ChatPanel(QWidget):
         # transcript position just after the word that was being spoken.
         self._speech_resume_position: int | None = None
         self._speech_resume_message_start: int | None = None
+        # While the user wheels / middle-button-scrolls / drag-selects, the
+        # spoken-word follow is detached so it never fights the gesture. The
+        # highlight keeps painting; the view snaps back to the spoken word on
+        # release or once wheel scrolling settles.
+        self._speech_follow_suspended = False
+        self._last_highlight_cursor: QTextCursor | None = None
+        self._speech_follow_resume_timer = QTimer(self)
+        self._speech_follow_resume_timer.setSingleShot(True)
+        self._speech_follow_resume_timer.setInterval(420)
+        self._speech_follow_resume_timer.timeout.connect(
+            self._resume_speech_follow)
         self._speech_rate = self._configured_speech_rate(
             self._settings_provider())
         # Translucent yellow wash (like a highlighter / Photoshop multiply
@@ -850,13 +861,43 @@ class ChatPanel(QWidget):
         window and the text flows past it; near the start/end of the
         document the scrollbar range clamps and the word sits as close
         to the center as the content allows.
+
+        While the user is actively scrolling or selecting, the forced scroll
+        is paused (``_speech_follow_suspended``) so it cannot fight the
+        gesture; the latest highlight cursor is remembered for the snap-back.
         """
+        self._last_highlight_cursor = QTextCursor(cursor)
+        if self._speech_follow_suspended:
+            return
         viewport = self.transcript.viewport()
         target = self.transcript.cursorRect(cursor)
         offset = viewport.rect().center().y() - target.center().y()
         if offset:
             scrollbar = self.transcript.verticalScrollBar()
             scrollbar.setValue(scrollbar.value() - offset)
+
+    def _begin_speech_follow_interaction(self) -> None:
+        """Detach auto-centering for a press/drag or wheel gesture."""
+        self._speech_follow_suspended = True
+        self._speech_follow_resume_timer.stop()
+
+    def _note_speech_wheel_scroll(self) -> None:
+        """Keep follow detached while wheel events arrive; snap when idle."""
+        self._speech_follow_suspended = True
+        self._speech_follow_resume_timer.start()
+
+    def _schedule_speech_follow_resume(self) -> None:
+        """Mouse release: let selection/click handling finish, then snap."""
+        QTimer.singleShot(120, self._resume_speech_follow)
+
+    def _resume_speech_follow(self) -> None:
+        """Re-attach follow and return the view to the spoken word."""
+        self._speech_follow_suspended = False
+        cursor = self._last_highlight_cursor
+        if cursor is None:
+            return
+        if self._speech_active or bool(self._routed_speech_text):
+            self._center_cursor_in_transcript(cursor)
 
     def _scroll_transcript_position_to_top(self, position: int) -> None:
         """Place a document position at the top of the transcript viewport."""
@@ -1117,6 +1158,22 @@ class ChatPanel(QWidget):
                 button.setStyleSheet(button_style)
 
     def eventFilter(self, watched, event) -> bool:
+        if watched is self.transcript.viewport():
+            event_type = event.type()
+            if event_type == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+                # Ctrl+Wheel is font zoom (handled below); plain wheel is the
+                # user scrolling, so detach follow until scrolling settles.
+                if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                    self._note_speech_wheel_scroll()
+            elif event_type == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+                # Left drag = text selection, middle = auto-scroll/drag.
+                if event.button() in (
+                        Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+                    self._begin_speech_follow_interaction()
+            elif event_type == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
+                if event.button() in (
+                        Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+                    self._schedule_speech_follow_resume()
         if (
             watched in (self.transcript.viewport(), self.input.viewport())
             and event.type() == QEvent.Type.MouseButtonRelease
@@ -2823,6 +2880,9 @@ class ChatPanel(QWidget):
         self._speech_message_start = None
         self._speech_excluded_ranges = []
         self.transcript.setExtraSelections([])
+        self._speech_follow_suspended = False
+        self._last_highlight_cursor = None
+        self._speech_follow_resume_timer.stop()
         self._player.stop()
         self._player.setSource(QUrl())
         self._clear_speech_files()
@@ -2844,6 +2904,9 @@ class ChatPanel(QWidget):
         self._speech_message_start = None
         self._speech_excluded_ranges = []
         self.transcript.setExtraSelections([])
+        self._speech_follow_suspended = False
+        self._last_highlight_cursor = None
+        self._speech_follow_resume_timer.stop()
         self._player.stop()
         self._player.setSource(QUrl())
         self._clear_speech_files()

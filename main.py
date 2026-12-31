@@ -957,7 +957,6 @@ class MainWindow(QMainWindow):
         self.target_combo.setMinimumWidth(90)
         self.target_combo.currentIndexChanged.connect(
             self._on_target_language_changed)
-        bar.addSeparator()
 
         self.thumbs_action = QAction("🖼  Pages", self)
         self.thumbs_action.setToolTip("Show / hide the pages panel")
