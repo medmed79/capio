@@ -122,6 +122,42 @@ class TestChatSpeechScrollFollow(unittest.TestCase):
             # Release defers the snap via a short timer.
             self.assertFalse(resume.called)
 
+    def test_active_selection_blocks_snap_until_deselected(self):
+        panel = self.panel
+        doc = panel.transcript.document()
+
+        selection = QTextCursor(doc)
+        selection.setPosition(40)
+        selection.setPosition(120, QTextCursor.MoveMode.KeepAnchor)
+        panel.transcript.setTextCursor(selection)
+        self.assertTrue(panel.transcript.textCursor().hasSelection())
+
+        panel._speech_active = True
+        panel._speech_follow_suspended = False
+        panel._last_highlight_cursor = self._end_cursor()
+        bar = panel.transcript.verticalScrollBar()
+
+        # Per-boundary centering is blocked while the user has a selection.
+        with mock.patch.object(bar, "setValue") as set_value:
+            panel._center_cursor_in_transcript(self._end_cursor())
+        self.assertFalse(set_value.called)
+
+        # Idle resume also stays detached instead of yanking to the word.
+        panel._speech_follow_suspended = False
+        panel._resume_speech_follow()
+        self.assertTrue(panel._speech_follow_suspended)
+
+        # A click elsewhere clears the selection; resume then snaps back.
+        cleared = QTextCursor(doc)
+        cleared.movePosition(QTextCursor.MoveOperation.Start)
+        panel.transcript.setTextCursor(cleared)
+        self.assertFalse(panel.transcript.textCursor().hasSelection())
+        panel._speech_follow_suspended = True
+        with mock.patch.object(bar, "setValue") as set_value:
+            panel._resume_speech_follow()
+        self.assertFalse(panel._speech_follow_suspended)
+        self.assertTrue(set_value.called)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -872,7 +872,10 @@ class ChatPanel(QWidget):
         gesture; the latest highlight cursor is remembered for the snap-back.
         """
         self._last_highlight_cursor = QTextCursor(cursor)
-        if self._speech_follow_suspended:
+        # A live user selection takes priority: never yank the view while the
+        # user is reading a chosen range, even if follow was resumed by a timer.
+        if (self._speech_follow_suspended
+                or self.transcript.textCursor().hasSelection()):
             return
         viewport = self.transcript.viewport()
         target = self.transcript.cursorRect(cursor)
@@ -900,7 +903,15 @@ class ChatPanel(QWidget):
         QTimer.singleShot(120, self._resume_speech_follow)
 
     def _resume_speech_follow(self) -> None:
-        """Re-attach follow and return the view to the spoken word."""
+        """Re-attach follow and return the view to the spoken word.
+
+        An active text selection keeps the view detached: the user may still be
+        reading the chosen range. The next click that clears the selection
+        schedules another resume, at which point the snap-back happens.
+        """
+        if self.transcript.textCursor().hasSelection():
+            self._speech_follow_suspended = True
+            return
         self._speech_follow_suspended = False
         cursor = self._last_highlight_cursor
         if cursor is None:
