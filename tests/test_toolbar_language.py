@@ -43,6 +43,42 @@ class TestToolbarLanguageButtons(unittest.TestCase):
         self.assertEqual(win.source_language_btn.text(), "From: English")
         self.assertEqual(win.settings["source_language"], "en")
 
+    def test_page_navigation_sits_between_pages_and_language_menus(self):
+        from PySide6.QtWidgets import QToolBar
+
+        toolbar = self.window.findChild(QToolBar)
+        self.assertIsNotNone(toolbar)
+        tokens = []
+        for action in toolbar.actions():
+            if action.isSeparator():
+                continue
+            label = action.text()
+            if not label:
+                widget = toolbar.widgetForAction(action)
+                label = (
+                    getattr(widget, "text", lambda: "")()
+                    or getattr(widget, "objectName", lambda: "")()
+                )
+            tokens.append(label)
+
+        def index_containing(needle):
+            for i, token in enumerate(tokens):
+                if needle in token:
+                    return i
+            self.fail(f"No toolbar control containing {needle!r}: {tokens}")
+
+        pages = index_containing("Pages")
+        previous = index_containing("◀")
+        following = index_containing("▶")
+        source = index_containing("From:")
+        target = index_containing("To:")
+        settings = index_containing("Settings")
+        self.assertLess(pages, previous)
+        self.assertLess(previous, following)
+        self.assertLess(following, source)
+        self.assertLess(source, target)
+        self.assertLess(target, settings)
+
 
 if __name__ == "__main__":
     unittest.main()

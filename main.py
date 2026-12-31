@@ -904,10 +904,6 @@ class MainWindow(QMainWindow):
         )
         bar.addSeparator()
 
-        add_action("◀", self.prev_page, "Previous page")
-        add_action("▶", self.next_page, "Next page")
-        bar.addSeparator()
-
         add_action("🔍 −", self.zoom_out, "Zoom out")
         add_action("🔍 +", self.zoom_in, "Zoom in")
 
@@ -969,6 +965,11 @@ class MainWindow(QMainWindow):
         self.thumbs_action.setChecked(bool(self.settings.get("thumbs_visible", False)))
         self.thumbs_action.toggled.connect(self._toggle_thumbs)
         bar.addAction(self.thumbs_action)
+        bar.addSeparator()
+
+        # Page navigation grouped between Pages and the language menus.
+        add_action("◀", self.prev_page, "Previous page")
+        add_action("▶", self.next_page, "Next page")
         bar.addSeparator()
 
         # From/To language menus for translations shown in Chat too. They
