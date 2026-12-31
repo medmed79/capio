@@ -1,6 +1,7 @@
 """Background worker for PDF text, OCR, and direct image translation."""
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 from PySide6.QtCore import QThread, Signal
@@ -95,22 +96,18 @@ class TranslateWorker(QThread):
                 return
             self.failed.emit(str(e))
 
-    def _translate_image(self) -> None:
+    def _consume_image_stream(self, settings: dict, started: float):
+        """Drain one image-translation stream; return (text, badge) or None."""
         from translators import chain
-        from config.settings import resolve_model
 
-        self.stage.emit(f"Sending image to {resolve_model(self._settings)}…")
-        import time
-        started = time.perf_counter()
         translated_text, badge = "", "—"
-        stream = chain.translate_image_stream(
-            self._pil_image, self._settings)
+        stream = chain.translate_image_stream(self._pil_image, settings)
         try:
             for kind, partial, current_badge in stream:
                 if self.isInterruptionRequested():
-                    return
+                    return None
                 if kind == "partial" and partial:
-                    if chain.translation_preview_matches_target(partial, self._settings):
+                    if chain.translation_preview_matches_target(partial, settings):
                         if self.first_text_secs is None:
                             self.first_text_secs = time.perf_counter() - started
                         self.partial.emit(partial)
@@ -121,16 +118,51 @@ class TranslateWorker(QThread):
             if close is not None:
                 close()
         if self.isInterruptionRequested():
+            return None
+        return translated_text, badge
+
+    def _translate_image(self) -> None:
+        from translators import chain
+        from config.settings import resolve_model
+
+        self.stage.emit(f"Sending image to {resolve_model(self._settings)}…")
+        started = time.perf_counter()
+        result = self._consume_image_stream(self._settings, started)
+        if result is None:
             return
-        wrong_language = chain._wrong_output_language(self._settings, translated_text)
+        translated_text, badge = result
+        wrong_language = chain._wrong_output_language(
+            self._settings, translated_text)
         if wrong_language:
             from translators.prompt import LANGUAGE_NAMES
 
             target_name = LANGUAGE_NAMES.get(
                 self._settings.get("target_language", "ar"), "Arabic")
-            raise RuntimeError(
-                f"Image translation returned {wrong_language} instead of "
-                f"{target_name}; no additional request was made.")
+            # Vision models sometimes echo the source-language page. Mirror the
+            # text-chunk path: make ONE corrective request with an explicit
+            # output-language instruction instead of failing the page. A hard
+            # failure here also killed successive reading and its background
+            # next-page prefetch on otherwise readable scanned pages.
+            self.stage.emit(
+                f"Correcting image translation language → {target_name}…")
+            correction = chain._language_correction_instruction(
+                self._settings, wrong_language)
+            corrected_settings = {
+                **self._settings,
+                "_language_correction": correction,
+                "_skip_language_check": True,
+            }
+            corrected = self._consume_image_stream(
+                corrected_settings, started)
+            if corrected is None:
+                return
+            translated_text, badge = corrected
+            still_wrong = chain._wrong_output_language(
+                self._settings, translated_text)
+            if still_wrong:
+                raise RuntimeError(
+                    f"Image translation returned {still_wrong} instead of "
+                    f"{target_name} after a correction request.")
         self.translate_secs = time.perf_counter() - started
         self.done.emit(translated_text, badge)
 

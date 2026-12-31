@@ -365,6 +365,56 @@ class SuccessiveReadingTests(unittest.TestCase):
         self.assertIsNone(host._automatic_page_waiting_for_prefetch)
         single_shot.assert_called_once()
 
+    def _translation_failure_host(self, retries=0, prefetch_error=None):
+        book, popup = mock.Mock(), mock.Mock()
+        host = SimpleNamespace(
+            _automatic_page_reading_popup=popup,
+            _automatic_page_reading_book=book,
+            _automatic_page_reading_page=2,
+            _automatic_page_translation_retries=retries,
+            _automatic_page_prefetch_error=prefetch_error,
+            _flash_info=mock.Mock(),
+            _translate_automatic_page=mock.Mock(),
+            _stop_automatic_page_reading=mock.Mock(),
+        )
+        return host, book, popup
+
+    def test_translation_failure_retries_same_page(self):
+        from main import MainWindow
+
+        host, book, popup = self._translation_failure_host(
+            prefetch_error=(2, "stale prefetch failure"))
+        error = ("Image translation stream failed for gemini-model; "
+                 "Image translation returned ar instead of French.")
+        with mock.patch("main.QTimer.singleShot") as shot:
+            MainWindow._on_automatic_page_translation_failed(
+                host, popup, error)
+
+        host._stop_automatic_page_reading.assert_not_called()
+        self.assertEqual(host._automatic_page_translation_retries, 1)
+        self.assertIsNone(host._automatic_page_prefetch_error)
+        shot.assert_called_once()
+        shot.call_args.args[1]()  # run the delayed retry now
+        host._translate_automatic_page.assert_called_once_with(
+            book, popup, 2)
+
+    def test_translation_failure_stops_for_fatal_or_exhausted(self):
+        from main import MainWindow
+
+        cases = (
+            (0, "Image translation requires a Gemini API key."),
+            (2, "Image translation returned ar instead of French."),
+        )
+        for retries, error in cases:
+            with self.subTest(retries=retries, error=error[:30]):
+                host, _book, popup = self._translation_failure_host(
+                    retries=retries)
+                with mock.patch("main.QTimer.singleShot") as shot:
+                    MainWindow._on_automatic_page_translation_failed(
+                        host, popup, error)
+                host._stop_automatic_page_reading.assert_called_once()
+                shot.assert_not_called()
+
     def test_stop_invalidates_prefetch_wait_callback(self):
         popup = self.popup()
         _, text = self.prepare_wait(popup)

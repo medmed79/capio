@@ -775,6 +775,31 @@ def _next_page_prefetch_enabled(settings, automatic_popup) -> bool:
     )
 
 
+# A failed page translation during successive reading is retried a few times
+# for transient/model-output problems, but configuration/credential errors
+# must stop immediately instead of re-requesting every page of a long book.
+AUTOMATIC_PAGE_TRANSLATION_MAX_RETRIES = 2
+_TRANSLATION_FATAL_ERROR_MARKERS = (
+    "api key",
+    "unified key",
+    "token",
+    "custom provider",
+    "text-only",
+    "does not support image",
+    "supports images",
+    "not configured",
+    "incomplete",
+    "provider not found",
+    "no gemini key",
+    "base url",
+)
+
+
+def _automatic_translation_error_retryable(error: str) -> bool:
+    text = (error or "").lower()
+    return not any(marker in text for marker in _TRANSLATION_FATAL_ERROR_MARKERS)
+
+
 class MainWindow(QMainWindow):
     ocrWarmed = Signal(bool)
 
@@ -816,6 +841,7 @@ class MainWindow(QMainWindow):
         self._automatic_page_reading_popup: TranslatePopup | None = None
         self._automatic_page_reading_page: int | None = None
         self._automatic_page_waiting_for_speech = False
+        self._automatic_page_translation_retries = 0
         self._automatic_page_reading_at_end = False
         self._automatic_page_reading_elapsed = QElapsedTimer()
         self._automatic_page_reading_time_timer = QTimer(self)
@@ -2818,6 +2844,7 @@ class MainWindow(QMainWindow):
             return
         self._automatic_page_waiting_for_speech = True
         self._automatic_page_speech_retries = 0
+        self._automatic_page_translation_retries = 0
         _sr_log.info(
             "Successive reading: page %s translated, starting speech",
             self._automatic_page_reading_page)
@@ -3179,9 +3206,45 @@ class MainWindow(QMainWindow):
     def _on_automatic_page_translation_failed(
         self, popup: TranslatePopup, error: str
     ) -> None:
-        if popup is self._automatic_page_reading_popup:
-            self._stop_automatic_page_reading()
-            self._flash_info(f"Automatic page reading stopped: {error}")
+        if popup is not self._automatic_page_reading_popup:
+            return
+        book = self._automatic_page_reading_book
+        page_no = self._automatic_page_reading_page
+        retries = getattr(self, "_automatic_page_translation_retries", 0)
+        if (
+            book is not None
+            and page_no is not None
+            and retries < AUTOMATIC_PAGE_TRANSLATION_MAX_RETRIES
+            and _automatic_translation_error_retryable(error)
+        ):
+            self._automatic_page_translation_retries = retries + 1
+            self._automatic_page_waiting_for_speech = False
+            # A stale background-prefetch error for this page must not make the
+            # retry take the "waiting for prefetch" branch or show its warning.
+            if (
+                self._automatic_page_prefetch_error is not None
+                and self._automatic_page_prefetch_error[0] == page_no
+            ):
+                self._automatic_page_prefetch_error = None
+            _sr_log.info(
+                "Successive reading: translation failed on page %s (%r); "
+                "retrying the page (%s/%s)",
+                page_no, error, retries + 1,
+                AUTOMATIC_PAGE_TRANSLATION_MAX_RETRIES)
+            self._flash_info(f"Retrying page {page_no + 1} translation…")
+
+            def retry_if_current():
+                if (
+                    book is self._automatic_page_reading_book
+                    and popup is self._automatic_page_reading_popup
+                    and page_no == self._automatic_page_reading_page
+                ):
+                    self._translate_automatic_page(book, popup, page_no)
+
+            QTimer.singleShot(900, retry_if_current)
+            return
+        self._stop_automatic_page_reading()
+        self._flash_info(f"Automatic page reading stopped: {error}")
 
     def _stop_other_speech(self, except_popup=None) -> None:
         """Enforce a single audible voice across popups and the chat panel.
@@ -3213,6 +3276,8 @@ class MainWindow(QMainWindow):
         self._automatic_page_reading_popup = None
         self._automatic_page_reading_page = None
         self._automatic_page_waiting_for_speech = False
+        self._automatic_page_translation_retries = 0
+        self._automatic_page_speech_retries = 0
         self._automatic_page_reading_at_end = False
         self._cancel_automatic_page_prefetch()
         if popup is not None:

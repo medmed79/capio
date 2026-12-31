@@ -143,23 +143,55 @@ class TestHindiTranslationContract(unittest.TestCase):
                 self.assertEqual(previews, [HINDI])
                 self.assertEqual(completed, [HINDI])
 
-    def test_wrong_image_language_is_not_accepted_or_retried(self):
+    def test_wrong_image_language_gets_one_corrective_retry(self):
         from popup.worker import TranslateWorker
 
         worker = TranslateWorker(settings(selection_mode="image"), pil_image=object())
-        completed, failures, previews = [], [], []
-        worker.partial.connect(previews.append)
+        completed, failures = [], []
         worker.done.connect(lambda text, badge: completed.append(text))
         worker.failed.connect(failures.append)
-        with mock.patch("translators.chain.translate_image_stream", return_value=iter([
-            ("partial", KOREAN, ""), ("done", KOREAN, "mock"),
-        ])) as stream:
+        calls = []
+
+        def fake_stream(_image, stream_settings):
+            calls.append(stream_settings)
+            if stream_settings.get("_language_correction"):
+                return iter([("done", HINDI, "mock")])
+            return iter([("done", KOREAN, "mock")])
+
+        with mock.patch(
+            "translators.chain.translate_image_stream",
+            side_effect=fake_stream,
+        ) as stream:
             worker.run()
+
+        self.assertEqual(failures, [])
+        self.assertEqual(completed, [HINDI])
+        self.assertEqual(stream.call_count, 2)
+        self.assertIn("_language_correction", calls[1])
+
+    def test_wrong_image_language_fails_after_one_correction(self):
+        from popup.worker import TranslateWorker
+
+        worker = TranslateWorker(settings(selection_mode="image"), pil_image=object())
+        completed, failures = [], []
+        worker.done.connect(lambda text, badge: completed.append(text))
+        worker.failed.connect(failures.append)
+
+        def fake_stream(_image, _stream_settings):
+            return iter([("done", KOREAN, "mock")])
+
+        with mock.patch(
+            "translators.chain.translate_image_stream",
+            side_effect=fake_stream,
+        ) as stream:
+            worker.run()
+
         self.assertEqual(completed, [])
-        self.assertEqual(previews, [])
         self.assertEqual(len(failures), 1)
         self.assertIn("instead of Hindi", failures[0])
-        stream.assert_called_once()
+        self.assertIn("after a correction", failures[0])
+        # One corrective request only; never a third.
+        self.assertEqual(stream.call_count, 2)
 
     def test_hindi_preview_keeps_latin_music_names_and_notation(self):
         text = "बाख (Bach) ने C major के बारे में विस्तार से समझाया है।"

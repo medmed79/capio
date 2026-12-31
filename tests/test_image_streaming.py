@@ -575,3 +575,71 @@ class TestImageStreamingFlow(unittest.TestCase):
             completed, [("early words and final text", "image model")])
         self.assertIsNotNone(worker.first_text_secs)
         self.assertLessEqual(worker.first_text_secs, worker.translate_secs)
+
+    def test_worker_corrects_wrong_language_image_translation(self):
+        from popup.worker import TranslateWorker
+
+        settings = dict(DEFAULTS, selection_mode="image", fast_mode=True,
+                        target_language="fr")
+        worker = TranslateWorker(
+            settings, pil_image=Image.new("RGB", (32, 24), "white"))
+        completed = []
+        failed = []
+        worker.done.connect(lambda text, badge: completed.append((text, badge)))
+        worker.failed.connect(failed.append)
+
+        calls = []
+
+        def fake_stream(_image, stream_settings):
+            calls.append(stream_settings)
+            if stream_settings.get("_language_correction"):
+                return iter([("done", "Texte français corrigé.", "img")])
+            return iter([("done", "نص عربي", "img")])
+
+        with (
+            mock.patch(
+                "translators.chain.translate_image_stream",
+                side_effect=fake_stream),
+            mock.patch(
+                "translators.chain._wrong_output_language",
+                side_effect=["ar", None]),
+            mock.patch(
+                "translators.chain._language_correction_instruction",
+                return_value="CORRECT"),
+        ):
+            worker.run()
+
+        self.assertEqual(failed, [])
+        self.assertEqual(completed, [("Texte français corrigé.", "img")])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1].get("_language_correction"), "CORRECT")
+        self.assertTrue(calls[1].get("_skip_language_check"))
+
+    def test_worker_fails_when_corrected_image_is_still_wrong(self):
+        from popup.worker import TranslateWorker
+
+        settings = dict(DEFAULTS, selection_mode="image", fast_mode=True,
+                        target_language="fr")
+        worker = TranslateWorker(
+            settings, pil_image=Image.new("RGB", (32, 24), "white"))
+        completed = []
+        failed = []
+        worker.done.connect(lambda text, badge: completed.append((text, badge)))
+        worker.failed.connect(failed.append)
+
+        with (
+            mock.patch(
+                "translators.chain.translate_image_stream",
+                return_value=iter([("done", "نص عربي", "img")])),
+            mock.patch(
+                "translators.chain._wrong_output_language",
+                side_effect=["ar", "ar"]),
+            mock.patch(
+                "translators.chain._language_correction_instruction",
+                return_value="CORRECT"),
+        ):
+            worker.run()
+
+        self.assertEqual(completed, [])
+        self.assertEqual(len(failed), 1)
+        self.assertIn("after a correction request", failed[0])
