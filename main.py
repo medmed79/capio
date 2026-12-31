@@ -36,6 +36,11 @@ VENV_PYTHON = APP_DIR / ".venv" / "Scripts" / "python.exe"
 VENV_PYTHONW = APP_DIR / ".venv" / "Scripts" / "pythonw.exe"
 MAX_RECENT_FILES = 15
 
+# Successive-reading transitions must reach the file-backed app log. Bare
+# logging.info calls land on the unconfigured root logger, whose records are
+# dropped in a windowed/frozen build, which made page-turn stalls invisible.
+_sr_log = logging.getLogger("harmony_translator.successive")
+
 
 def _venv_python_usable(candidate: Path) -> bool:
     """True only if `candidate` is a runnable interpreter.
@@ -2813,7 +2818,7 @@ class MainWindow(QMainWindow):
             return
         self._automatic_page_waiting_for_speech = True
         self._automatic_page_speech_retries = 0
-        logging.info(
+        _sr_log.info(
             "Successive reading: page %s translated, starting speech",
             self._automatic_page_reading_page)
         if (
@@ -3022,14 +3027,22 @@ class MainWindow(QMainWindow):
                                 self._translate_automatic_page(b, p, n),
                         )
             return
-        logging.info(
+        _sr_log.info(
             "Successive reading: prefetched translation for page %s", page_no)
         self._automatic_page_prefetch_result = (
             book, page_no, source_text, translated_text, badge,
             worker._pil_image if not source_text else None)
         popup = self._automatic_page_reading_popup
         if popup is not None:
-            popup.prefetch_speech_markdown(translated_text)
+            # Speech preparation is an optimisation only. A failure here must
+            # not skip storing the translation or resuming a page turn that is
+            # waiting on this prefetch.
+            try:
+                popup.prefetch_speech_markdown(translated_text)
+            except Exception:
+                _sr_log.exception(
+                    "Successive reading: speech prefetch failed for page %s; "
+                    "the translated page is still ready", page_no)
         if self._automatic_page_waiting_for_prefetch == page_no:
             self._automatic_page_waiting_for_prefetch = None
             QTimer.singleShot(
@@ -3101,7 +3114,7 @@ class MainWindow(QMainWindow):
             and navigation_page != self._automatic_page_reading_page
         ):
             return
-        logging.info(
+        _sr_log.info(
             "Successive reading: speech finished on page %s (error=%r)",
             self._automatic_page_reading_page, error)
         self._automatic_page_waiting_for_speech = False
@@ -3114,7 +3127,7 @@ class MainWindow(QMainWindow):
             retries = getattr(self, "_automatic_page_speech_retries", 0)
             if retries < 2 and page_no is not None:
                 self._automatic_page_speech_retries = retries + 1
-                logging.info(
+                _sr_log.info(
                     "Successive reading: speech failed on page %s (%r); "
                     "retrying the page (%s/2)", page_no, error, retries + 1)
                 self._automatic_page_waiting_for_speech = True
@@ -4712,6 +4725,21 @@ def _speech_code_fingerprint() -> str:
 
 def main():
     log = setup_logging()
+
+    # In a windowed/frozen build stderr is gone, so an unhandled exception in a
+    # Qt slot (e.g. a successive-reading page turn) otherwise vanishes and the
+    # feature simply appears dead. Persist the traceback to the app log.
+    def _log_uncaught(exc_type, exc_value, exc_tb):
+        try:
+            log.error(
+                "Uncaught exception",
+                exc_info=(exc_type, exc_value, exc_tb))
+        except Exception:
+            pass
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _log_uncaught
+
     from config.app_icon import ICON_READER, apply_window_icon
 
     try:

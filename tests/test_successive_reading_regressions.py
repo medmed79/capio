@@ -334,6 +334,37 @@ class SuccessiveReadingTests(unittest.TestCase):
         self.assertTrue(
             chat_panel.show_translation.call_args.kwargs["prefetch_speech"])
 
+    def test_prefetch_done_resumes_when_speech_prefetch_raises(self):
+        from main import MainWindow
+
+        book = mock.Mock()
+        popup = mock.Mock()
+        popup.prefetch_speech_markdown.side_effect = RuntimeError("speech boom")
+        worker = mock.Mock()
+        worker._pil_image = None
+
+        host = SimpleNamespace(
+            settings={"prefetch_next_page_translation": True},
+            _automatic_page_prefetch_metadata={worker: (book, 1, None)},
+            _automatic_page_prefetch_worker=worker,
+            _automatic_page_reading_book=book,
+            _automatic_page_reading_popup=popup,
+            _automatic_page_reading_page=0,
+            _automatic_page_waiting_for_prefetch=1,
+            _automatic_page_prefetch_result=None,
+            _automatic_page_prefetch_error=None,
+        )
+        with mock.patch("main.QTimer.singleShot") as single_shot:
+            # Must not raise even though speech preparation fails.
+            MainWindow._on_automatic_page_prefetch_done(
+                host, worker, "Translated next page", "Test")
+
+        self.assertIsNotNone(host._automatic_page_prefetch_result)
+        self.assertEqual(host._automatic_page_prefetch_result[1], 1)
+        # The page turn waiting on this prefetch is still resumed.
+        self.assertIsNone(host._automatic_page_waiting_for_prefetch)
+        single_shot.assert_called_once()
+
     def test_stop_invalidates_prefetch_wait_callback(self):
         popup = self.popup()
         _, text = self.prepare_wait(popup)
