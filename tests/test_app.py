@@ -11942,8 +11942,8 @@ class TestMemoryZoom(_GuiCase):
             self.assertEqual(len(toolbars), 1)
             toolbar = toolbars[0]
             labels = [action.text() for action in toolbar.actions()]
-            zoom_in = labels.index("🔍  Zoom +")
-            zoom_out = labels.index("🔍  Zoom −")
+            zoom_in = labels.index("🔍 +")
+            zoom_out = labels.index("🔍 −")
             self.assertEqual(abs(zoom_in - zoom_out), 1)
         finally:
             try:

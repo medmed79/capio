@@ -801,6 +801,12 @@ class MainWindow(QMainWindow):
         self._chat_close_button: QToolButton | None = None
         self._chat_last_seconds: float | None = None
         self.popups: list[TranslatePopup] = []
+        # Checkable menu actions behind the main-toolbar From/To language
+        # buttons; the hidden source/target combos remain the state model.
+        self._toolbar_language_actions: dict[str, dict[str, QAction]] = {
+            "source": {},
+            "target": {},
+        }
         self._automatic_page_reading_book: BookView | None = None
         self._automatic_page_reading_popup: TranslatePopup | None = None
         self._automatic_page_reading_page: int | None = None
@@ -898,12 +904,12 @@ class MainWindow(QMainWindow):
         )
         bar.addSeparator()
 
-        add_action("◀  Prev page", self.prev_page, "Jump to the previous page")
-        add_action("Next page  ▶", self.next_page, "Jump to the next page")
+        add_action("◀", self.prev_page, "Previous page")
+        add_action("▶", self.next_page, "Next page")
         bar.addSeparator()
 
-        add_action("🔍  Zoom −", self.zoom_out, "Zoom out")
-        add_action("🔍  Zoom +", self.zoom_in, "Zoom in")
+        add_action("🔍 −", self.zoom_out, "Zoom out")
+        add_action("🔍 +", self.zoom_in, "Zoom in")
 
         self.zoom_combo = QComboBox()
         self.zoom_combo.setEditable(True)
@@ -963,6 +969,17 @@ class MainWindow(QMainWindow):
         self.thumbs_action.setChecked(bool(self.settings.get("thumbs_visible", False)))
         self.thumbs_action.toggled.connect(self._toggle_thumbs)
         bar.addAction(self.thumbs_action)
+        bar.addSeparator()
+
+        # From/To language menus for translations shown in Chat too. They
+        # drive the same hidden source/target combos the popups and settings
+        # sync through, so every surface shares one language selection.
+        self.source_language_btn = self._create_language_tool_button(
+            "source", self.settings.get("source_language", "auto"))
+        self.target_language_btn = self._create_language_tool_button(
+            "target", self.settings.get("target_language", "ar"))
+        bar.addWidget(self.source_language_btn)
+        bar.addWidget(self.target_language_btn)
         bar.addSeparator()
 
         add_action("⚙  Settings", self.open_settings, "API keys and options")
@@ -2353,6 +2370,76 @@ class MainWindow(QMainWindow):
                 popup.sync_languages(source_language, target_language)
         save(self.settings)
 
+    @staticmethod
+    def _toolbar_language_text(kind: str, code: str) -> str:
+        labels = {language_code: label for label, language_code in LANGUAGE_CHOICES}
+        labels["auto"] = "Auto"
+        language = labels.get(code, str(code).upper())
+        direction = "From" if kind == "source" else "To"
+        return f"{direction}: {language}"
+
+    def _create_language_tool_button(
+        self, kind: str, selected_code: str,
+    ) -> QToolButton:
+        tooltip = (
+            "Source language — Auto detects it, or choose a language"
+            if kind == "source" else "Language to translate into"
+        )
+        button = QToolButton(self)
+        button.setObjectName(
+            "mainSourceLanguageButton" if kind == "source"
+            else "mainTargetLanguageButton")
+        button.setToolTip(tooltip)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        button.setMinimumWidth(112)
+        menu = QMenu(button)
+        choices = (
+            (("Auto", "auto"), *LANGUAGE_CHOICES)
+            if kind == "source" else LANGUAGE_CHOICES
+        )
+        actions: dict[str, QAction] = {}
+        for label, code in choices:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(code == selected_code)
+            actions[code] = action
+            action.triggered.connect(
+                lambda _checked=False, language=code, language_kind=kind:
+                    self._on_toolbar_language_selected(language_kind, language)
+            )
+        button.setMenu(menu)
+        button.setText(self._toolbar_language_text(kind, selected_code))
+        button.setAccessibleName(button.text())
+        self._toolbar_language_actions[kind] = actions
+        return button
+
+    def _on_toolbar_language_selected(self, kind: str, code: str) -> None:
+        combo = self.source_combo if kind == "source" else self.target_combo
+        if kind == "source":
+            index = self._language_index(code, default="auto")
+        else:
+            index = self._language_index(code, default="ar") - 1
+        index = max(0, min(index, combo.count() - 1))
+        if combo.currentIndex() != index:
+            # Fires the existing handler: saves settings and syncs popups.
+            combo.setCurrentIndex(index)
+        self._refresh_toolbar_language_buttons()
+
+    def _refresh_toolbar_language_buttons(self) -> None:
+        for kind, combo, attr in (
+            ("source", self.source_combo, "source_language_btn"),
+            ("target", self.target_combo, "target_language_btn"),
+        ):
+            button = getattr(self, attr, None)
+            if button is None:
+                continue
+            code = combo.currentData() or ("auto" if kind == "source" else "ar")
+            button.setText(self._toolbar_language_text(kind, code))
+            button.setAccessibleName(button.text())
+            for language, action in self._toolbar_language_actions.get(kind, {}).items():
+                action.setChecked(language == code)
+
     def _sync_language_combos(self) -> None:
         self.source_combo.blockSignals(True)
         self.target_combo.blockSignals(True)
@@ -2363,6 +2450,7 @@ class MainWindow(QMainWindow):
             self._language_index(self.settings.get("target_language", "ar")) - 1)
         self.source_combo.blockSignals(False)
         self.target_combo.blockSignals(False)
+        self._refresh_toolbar_language_buttons()
 
     def _sync_popup_languages(self) -> None:
         self._cancel_automatic_page_prefetch()
