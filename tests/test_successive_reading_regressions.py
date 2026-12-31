@@ -233,6 +233,107 @@ class SuccessiveReadingTests(unittest.TestCase):
         begin.assert_called_once_with(0)
         worker.requestInterruption.assert_called_once()
 
+    def test_next_page_prefetch_key_matches_rendered_page(self):
+        # Multi-line prose plus a table. Raw-Markdown extraction used to differ
+        # from the rendered document (soft line breaks and table layout), so the
+        # in-flight next-page prefetch key missed at the page turn: the healthy
+        # synthesis was cancelled and restarted, opening an audible gap.
+        markdown = (
+            "# Chapter One\n\n"
+            "First line of the page.\n"
+            "Second line that has to stay aligned.\n\n"
+            "| Note | Degree |\n|---|---|\n| C | 1 |\n| D | 2 |\n"
+        )
+        popup = self.popup()
+        popup._speech_available = True
+        popup._speech_engine = "edge"
+        popup.settings["fast_mode"] = True
+        worker = mock.Mock()
+        worker.isRunning.return_value = True
+        worker.isInterruptionRequested.return_value = False
+        with mock.patch(
+            "popup.translate_popup.SpeechWorker", return_value=worker
+        ):
+            popup.prefetch_speech_markdown(markdown)
+        self.assertIs(popup._speech_prefetch_worker, worker)
+
+        # The page turn displays the exact prefetched markdown.
+        popup.set_pretranslated_content(markdown, "Test")
+        popup._speech_prefetch_timer.stop()
+
+        speech_text = popup._speech_text_from_document(
+            popup.result.document()).lstrip()
+        popup._speech_active = True
+        popup._speech_allow_prefetch_wait = True
+        with mock.patch("popup.translate_popup.QTimer.singleShot"):
+            engaged = popup._wait_for_page_speech_prefetch(speech_text, 0)
+        self.assertTrue(engaged)
+        self.assertIs(popup._speech_prefetch_wait_worker, worker)
+        # A matching, healthy prefetch must survive the transition untouched.
+        worker.requestInterruption.assert_not_called()
+
+    def test_translation_speech_helper_matches_rendered_document(self):
+        popup = self.popup()
+        pages = (
+            "Line one\nline two\nline three\n",
+            "| A | B |\n|---|---|\n| 1 | 2 |\n",
+            "Simple math $x^2$ and $D_9$ inline.\n",
+            "```music\ne|--0--|\n```\nAfter the example.\n",
+        )
+        for markdown in pages:
+            with self.subTest(markdown=markdown[:24]):
+                helper_text = (
+                    popup._speech_text_for_translation_markdown(
+                        markdown).lstrip()
+                )
+                popup._render_markdown(markdown)
+                rendered_text = popup._speech_text_from_document(
+                    popup.result.document()).lstrip()
+                self.assertEqual(helper_text, rendered_text)
+
+    def test_chat_show_translation_can_skip_its_own_prefetch(self):
+        from ui.chat_panel import ChatPanel
+
+        panel = ChatPanel(lambda: {"speech_rate": 1.0})
+        self.addCleanup(panel.deleteLater)
+        with (
+            mock.patch.object(
+                panel, "_schedule_routed_speech_prefetch") as schedule,
+            mock.patch.object(
+                panel, "_cancel_routed_speech_prefetch") as cancel,
+        ):
+            panel.show_translation(
+                "source", "translated page", "", prefetch_speech=False)
+        schedule.assert_not_called()
+        cancel.assert_called_once()
+
+        with mock.patch.object(
+            panel, "_schedule_routed_speech_prefetch") as schedule:
+            panel.show_translation("source", "another page", "")
+        schedule.assert_called_once()
+
+    def test_chat_mirror_skips_prefetch_during_successive_reading(self):
+        from main import MainWindow
+
+        popup = self.popup()
+        popup._translation_text = "صفحة مترجمة جاهزة"
+        popup._worker = None
+        chat_panel = mock.Mock()
+        host = SimpleNamespace(
+            _chat_translation_popup=popup,
+            _chat_panel=chat_panel,
+            _automatic_page_reading_popup=popup,
+        )
+        MainWindow._mirror_translation_to_chat(host, popup)
+        self.assertFalse(
+            chat_panel.show_translation.call_args.kwargs["prefetch_speech"])
+
+        # Outside a successive session the chat panel warms its own cache.
+        host._automatic_page_reading_popup = None
+        MainWindow._mirror_translation_to_chat(host, popup)
+        self.assertTrue(
+            chat_panel.show_translation.call_args.kwargs["prefetch_speech"])
+
     def test_stop_invalidates_prefetch_wait_callback(self):
         popup = self.popup()
         _, text = self.prepare_wait(popup)

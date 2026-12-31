@@ -603,6 +603,7 @@ class ChatPanel(QWidget):
 
     def show_translation(
         self, source_text: str, translated_text: str, badge: str = "",
+        *, prefetch_speech: bool = True,
     ) -> None:
         translated = translated_text.strip()
         if not translated:
@@ -635,7 +636,14 @@ class ChatPanel(QWidget):
         if self._routed_speech_document_start is not None:
             self._scroll_transcript_position_to_top(
                 self._routed_speech_document_start)
-        self._schedule_routed_speech_prefetch()
+        if prefetch_speech:
+            self._schedule_routed_speech_prefetch()
+        else:
+            # Successive reading synthesises/plays this page through the
+            # hidden reader popup. Starting the chat panel's own identical
+            # prefetch would only add a competing TTS request at the page
+            # turn, so drop any stale chat prefetch and stay silent here.
+            self._cancel_routed_speech_prefetch()
         self._update_explain_button_state()
 
     def _schedule_routed_speech_prefetch(self) -> None:

@@ -3842,7 +3842,11 @@ class TranslatePopup(QDialog):
 
     def prefetch_speech_markdown(self, markdown: str) -> None:
         """Prepare the next translated page without changing the current player."""
-        text = self._speech_text_for_markdown(markdown).lstrip()
+        # Derive the spoken text from the same Markdown pipeline the page view
+        # uses. A raw-Markdown extraction differs in line/paragraph breaks and
+        # math expansion, which made the prefetch key miss at the page turn and
+        # forced a duplicate synthesis (the audible gap between pages).
+        text = self._speech_text_for_translation_markdown(markdown).lstrip()
         self._learn_speech_glossary(text)
         self._start_speech_prefetch_text(text, next_page=True)
 
@@ -3865,6 +3869,42 @@ class TranslatePopup(QDialog):
     def _speech_text_for_markdown(cls, markdown: str) -> str:
         document = QTextDocument()
         document.setMarkdown(markdown)
+        return cls._speech_text_from_document(document)
+
+    @classmethod
+    def _speech_text_for_translation_markdown(cls, markdown: str) -> str:
+        """Spoken text a translated page will have once it is rendered.
+
+        The successive-reading prefetch synthesises the next page before that
+        page is shown. It therefore cannot read the visible document; this
+        mirrors :meth:`_render_markdown`'s text pipeline into a throwaway
+        document (heading-bold removal, math preparation, inline-notation
+        conversion) and recreates the speech-relevant math image fragments so
+        the result is character-identical to what
+        :meth:`_begin_speech` extracts from the live widget. Keeping the two in
+        lockstep is what lets the page turn reuse the prefetched cache/worker
+        instead of starting a second synthesis.
+        """
+        from translators.chain import _remove_nonheading_bold
+
+        text = _remove_nonheading_bold(markdown)
+        prepared, math_segments = prepare_math_markdown(text)
+        document = QTextDocument()
+        document.setMarkdown(
+            cls._markdown_with_inline_notation(prepared))
+        # Complex/display math is an inline image in the real view, and speech
+        # reads its linearized alt text. Insert image fragments carrying that
+        # same alt (no image resource is needed for text extraction).
+        for index, segment in enumerate(math_segments):
+            cursor = document.find(segment.placeholder)
+            if cursor.isNull():
+                continue
+            image_format = QTextImageFormat()
+            image_format.setName(f"capio-speech-math-{index}")
+            image_format.setProperty(
+                QTextFormat.Property.UserProperty, segment.alt)
+            cursor.removeSelectedText()
+            cursor.insertImage(image_format)
         return cls._speech_text_from_document(document)
 
     def _start_speech_prefetch_text(

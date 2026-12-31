@@ -3957,8 +3957,16 @@ class MainWindow(QMainWindow):
         if secs > 0:
             self._chat_last_seconds = secs
             self._update_chat_model_label()
+        # During successive reading the hidden reader popup already prefetches
+        # and speaks this page; avoid launching a second identical chat TTS
+        # synthesis at the exact moment the page turns.
+        successive_reading = self._automatic_page_reading_popup is popup
         self._chat_panel.show_translation(
-            getattr(popup, "_source_text", "") or "", translated, badge)
+            getattr(popup, "_source_text", "") or "",
+            translated,
+            badge,
+            prefetch_speech=not successive_reading,
+        )
 
     def _chat_highlight_popup_matches(self, popup) -> bool:
         """Whether this popup's speech should be mirrored onto the chat.
