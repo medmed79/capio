@@ -47,6 +47,8 @@ dist/
 # (re)creates them for the local copy with correct targets and icons.
 /CapioReader.lnk
 /CapioFloat.lnk
+/CapioReader-Dev.lnk
+/CapioFloat-Dev.lnk
 
 # Local test and profiling artifacts
 _probe*.py

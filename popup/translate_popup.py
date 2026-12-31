@@ -54,7 +54,7 @@ from .speech_worker import (
     speech_word_span,
     configured_speech_rate, speech_language, speech_rate_setting_key,
     build_latin_only_speech, is_no_audio_error, learn_latin_pairs,
-    split_highlight_ranges,
+    split_highlight_ranges, _first_complete_speech_sentence,
 )
 from config.settings import (
     configure_playback_volume,
@@ -860,6 +860,9 @@ class TranslatePopup(QDialog):
         self._speech_prefetch_timer.setSingleShot(True)
         self._speech_prefetch_timer.setInterval(SPEECH_PREFETCH_DELAY_MS)
         self._speech_prefetch_timer.timeout.connect(self._start_speech_prefetch)
+        # One stable streaming lead-in is prefetched per translation generation;
+        # reset by _reset_speech_for_new_translation when a new result arrives.
+        self._streaming_lead_prefetch_started = False
 
         self._apply_popup_style()
         self._start_translation_worker(
@@ -1111,6 +1114,7 @@ class TranslatePopup(QDialog):
         self._speech_prefetch_timer.stop()
         self._speech_prefetch_wait_worker = None
         self._speech_allow_prefetch_wait = False
+        self._streaming_lead_prefetch_started = False
         if not preserve_speech_prefetch:
             self._cancel_speech_prefetch()
         self._speech_index = 0
@@ -1194,6 +1198,52 @@ class TranslatePopup(QDialog):
             self.result.setTextCursor(cursor)
             self._apply_streamed_typography()
         self._streamed_partial = text
+        self._maybe_prefetch_streaming_lead()
+
+    def _maybe_prefetch_streaming_lead(self) -> None:
+        """Warm the short lead segment as soon as streamed text stabilizes.
+
+        The first complete sentence alone is too short/unstable; once the
+        streamed translation grows enough for the continuous planner to split
+        a lead plus a remainder, that lead prefix is final and is synthesized
+        into the cache. A later Read/word click then starts from the cached
+        lead instead of paying a fresh round-trip. Fires at most once per
+        translation generation.
+        """
+        if self._streaming_lead_prefetch_started:
+            return
+        if (
+            not getattr(self, "_speech_available", False)
+            or self._speech_engine != "edge"
+            or not self.settings.get("fast_mode", True)
+            or self._speech_active
+            or not self.chat_panel.isHidden()
+            or self._close_pending
+        ):
+            return
+        markdown = self._streamed_partial or ""
+        if not markdown.strip():
+            return
+        speech_text = self._speech_text_for_markdown(markdown)
+        if not _first_complete_speech_sentence(speech_text):
+            return
+        try:
+            kwargs = self._speech_worker_kwargs(speech_text, 0)
+            probe = SpeechWorker(
+                speech_text,
+                None,
+                **kwargs,
+                continuous_stream=True,
+                stream_audio=False,
+            )
+        except Exception:
+            logging.exception("Streaming speech lead probe failed")
+            return
+        if len(probe._segments) < 2:
+            return
+        lead_text = probe._segments[0]
+        self._streaming_lead_prefetch_started = True
+        self._start_speech_prefetch_text(lead_text)
 
     def _apply_streamed_font_size(
         self, start_position: int | None = None,
@@ -3440,38 +3490,12 @@ class TranslatePopup(QDialog):
             continuous_stream=True,
             stream_audio=False,
         )
-        if len(probe._segments) != 1:
+        joined = probe.read_joined_cache()
+        if joined is None:
             return False
-        segment = probe._segments[0]
-        spans = probe._segment_word_spans[0]
-        synthesis_text = probe._synthesis_text(segment)
-        voice = probe._segment_voices[0]
-        key = _cache_key(
-            synthesis_text,
-            voice,
-            probe._rate,
-            ssml_language=probe._ssml_language_for_segment(
-                synthesis_text, voice),
-            engine=self._speech_engine,
-        )
-        hit = SpeechWorker._read_cache(key)
-        if hit is None:
+        audio, boundaries = joined
+        if not audio or not boundaries:
             return False
-        audio, cached_boundaries = hit
-        if not audio or not all(
-            0 <= first < last <= len(spans)
-            for _, _, first, last in cached_boundaries
-        ):
-            return False
-        boundaries = [
-            (
-                start,
-                duration,
-                spans[first_word][0] + source_offset,
-                spans[last_word - 1][1] + source_offset,
-            )
-            for start, duration, first_word, last_word in cached_boundaries
-        ]
         tick = None
         for start, _duration, word_start, word_end in boundaries:
             if word_start <= offset < word_end:
@@ -3626,38 +3650,12 @@ class TranslatePopup(QDialog):
             continuous_stream=True,
             stream_audio=False,
         )
-        if len(probe._segments) != 1:
+        joined = probe.read_joined_cache()
+        if joined is None:
             return False
-        segment = probe._segments[0]
-        spans = probe._segment_word_spans[0]
-        synthesis_text = probe._synthesis_text(segment)
-        voice = probe._segment_voices[0]
-        key = _cache_key(
-            synthesis_text,
-            voice,
-            probe._rate,
-            ssml_language=probe._ssml_language_for_segment(
-                synthesis_text, voice),
-            engine=self._speech_engine,
-        )
-        hit = SpeechWorker._read_cache(key)
-        if hit is None:
+        audio, boundaries = joined
+        if not audio or not boundaries:
             return False
-        audio, cached_boundaries = hit
-        if not audio or not all(
-            0 <= first < last <= len(spans)
-            for _, _, first, last in cached_boundaries
-        ):
-            return False
-        boundaries = [
-            (
-                start,
-                duration,
-                spans[first_word][0] + source_offset,
-                spans[last_word - 1][1] + source_offset,
-            )
-            for start, duration, first_word, last_word in cached_boundaries
-        ]
         # Detach first: the in-flight synthesis is obsolete, and its queued
         # finish must land as a harmless no-op instead of resetting the state
         # set up below.
@@ -3780,10 +3778,16 @@ class TranslatePopup(QDialog):
         self.spin.show()
         self.speak_btn.setEnabled(False)
         self.speak_btn.setText("Preparing speech…")
+        # A mid-text start (word click, or resume at a remembered offset) uses
+        # seekable segment files: the chunked live stream cannot seek and is
+        # meant for a top-of-text read, which keeps the low first-audio latency.
+        use_live_stream = (
+            self._speech_engine == "edge" and start_offset == 0
+        )
         try:
             stream_server = (
                 self._create_speech_stream_server()
-                if self._speech_engine == "edge"
+                if use_live_stream
                 else None
             )
         except (OSError, RuntimeError) as error:
@@ -3800,8 +3804,8 @@ class TranslatePopup(QDialog):
             self,
             **kwargs,
             stream_server=stream_server,
-            continuous_stream=True,
-            stream_audio=True,
+            continuous_stream=use_live_stream,
+            stream_audio=use_live_stream,
             trace=self._speech_trace,
         )
         self._speech_expected_end_offset = self._speech_worker.source_end_offset

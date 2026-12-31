@@ -4645,7 +4645,9 @@ def main():
     app.setApplicationVersion(APP_VERSION)
     apply_window_icon(app, ICON_READER)
     log.info("Capio V%s reader; app directory: %s", APP_VERSION, APP_DIR)
-    from popup.speech_temp import start_speech_cleanup, stop_speech_cleanup
+    from popup.speech_temp import (
+        prime_audio_output, start_speech_cleanup, stop_speech_cleanup,
+    )
     app.aboutToQuit.connect(stop_speech_cleanup)
     app.setStyleSheet(APP_STYLE)
     try:
@@ -4673,6 +4675,9 @@ def main():
     win.activateWindow()
     # Background from here on: the janitor's first step is the cache prune.
     start_speech_cleanup(_lazy_prune_cache)
+    # Pay the one-time audio-device start now, on the event loop, so the first
+    # Read-aloud click does not wait on it. Silent clip; never touches volume.
+    QTimer.singleShot(1200, prime_audio_output)
 
     def _warm_tts() -> None:
         try:

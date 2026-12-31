@@ -41,6 +41,23 @@ translate selected text and images elsewhere on your screen.
 Capio keeps the translated passage beside the page, so you can continue
 reading without switching applications.
 
+## Two places to read a translation: popup or Chat
+
+The translation window shows the translation next to the original. If you
+would rather keep the page completely uncovered, click **Chat Tr.** in the
+translation window's toolbar. The complete translation is then delivered to
+the **Chat** panel — the same full translation, not only an explanation — and
+stays there next to the AI explanation and any follow-up questions.
+
+- **Chat Tr. off (default):** the translation opens in its own popup window.
+- **Chat Tr. on:** the translation opens in the Chat panel, where you can read
+  it with word-by-word highlighting and **Read aloud** (the same voice, speed
+  and click-to-listen controls), see math and code rendered, and ask
+  follow-up questions without leaving the panel.
+
+Click **Chat Tr.** again to send translations back to the popup. The separate
+**Chat** toolbar button opens the assistant chat at any time.
+
 ## Floating translator: translate what is on your screen
 
 Keep the floating button available over other applications, select an area,
@@ -49,6 +66,7 @@ then translate its text with OCR or send the image to a vision-capable model.
 ## What you can do
 
 - Translate a word, passage, or full page beside the original.
+- Send the complete translation into the Chat panel with **Chat Tr.** — Chat translates the passage itself, not only explains it.
 - Read scanned pages with OCR, or send an image to a vision-capable model.
 - Ask AI to explain difficult passages.
 - Listen to translations and follow word-by-word highlighting; resume where you

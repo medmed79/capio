@@ -1414,7 +1414,9 @@ def main():
     app.setApplicationName("Capio")
     app.setApplicationVersion(APP_VERSION)
     log.info("Capio V%s floating translator; app directory: %s", APP_VERSION, APP_DIR)
-    from popup.speech_temp import start_speech_cleanup, stop_speech_cleanup
+    from popup.speech_temp import (
+        prime_audio_output, start_speech_cleanup, stop_speech_cleanup,
+    )
     app.aboutToQuit.connect(stop_speech_cleanup)
     app.setWindowIcon(_floating_app_icon())
     try:
@@ -1445,6 +1447,10 @@ def main():
     # Background from here on: the janitor's first step imports speech_worker
     # and prunes the shared speech cache, off the startup path.
     start_speech_cleanup(_prune_shared_speech_cache)
+    # Warm the audio output once with silence so the first Read-aloud click
+    # does not pay the one-time device start. Never touches user volume.
+    from PySide6.QtCore import QTimer
+    QTimer.singleShot(1200, prime_audio_output)
     log.info("floating translator started (frozen=%s)", getattr(sys, "frozen", False))
     sys.exit(app.exec())
 

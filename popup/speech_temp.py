@@ -166,3 +166,75 @@ def stop_speech_cleanup() -> None:
 
 
 atexit.register(stop_speech_cleanup)
+
+
+_PRIMER_STATE: dict | None = None
+
+
+def prime_audio_output() -> None:
+    """Open the OS audio pipeline once with digital silence.
+
+    The first ``QMediaPlayer.play()`` in a process pays a one-time audio-device
+    start (measured around a second before the position starts advancing); every
+    later player starts in ~0.1-0.2 s. Running that initialization at startup
+    keeps it off the first Read-aloud/word click. The clip is pure silence at
+    unity gain, so the user's Windows volume is never read, saved or changed.
+    """
+    global _PRIMER_STATE
+    if _PRIMER_STATE is not None:
+        return
+    try:
+        import io
+        import wave
+
+        from PySide6.QtCore import QTimer, QUrl
+        from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(24000)
+            # 0.5 s of zero samples: long enough to start the device.
+            wav.writeframes(b"\x00\x00" * 12000)
+        path = create_speech_file(buffer.getvalue(), suffix=".wav")
+
+        player = QMediaPlayer()
+        audio_output = QAudioOutput()
+        player.setAudioOutput(audio_output)
+        state = {"done": False}
+        _PRIMER_STATE = {"player": player, "audio": audio_output, "path": path}
+
+        def cleanup() -> None:
+            if state["done"]:
+                return
+            state["done"] = True
+            try:
+                player.stop()
+            except Exception:
+                pass
+            try:
+                release_speech_file(path)
+            except Exception:
+                pass
+            try:
+                player.deleteLater()
+                audio_output.deleteLater()
+            except Exception:
+                pass
+            global _PRIMER_STATE
+            _PRIMER_STATE = None
+
+        player.mediaStatusChanged.connect(
+            lambda status: cleanup()
+            if status == QMediaPlayer.MediaStatus.EndOfMedia else None)
+        player.errorOccurred.connect(lambda *_args: cleanup())
+        # Never leave the hidden primer playing if the backend neither ends
+        # nor errors (e.g. a machine with no audio device).
+        QTimer.singleShot(4000, cleanup)
+        player.setSource(QUrl.fromLocalFile(path))
+        player.play()
+    except Exception:
+        logging.getLogger(__name__).debug(
+            "Audio output priming failed (non-fatal)", exc_info=True)
+        _PRIMER_STATE = None

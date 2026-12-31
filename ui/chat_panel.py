@@ -52,7 +52,7 @@ from config.settings import (
 from popup.chat_worker import ChatWorker
 from popup.audio_stream import AudioStreamServer
 from popup.math_render import prepare_math_markdown, render_math_image
-from popup.speech_temp import release_speech_file
+from popup.speech_temp import create_speech_file, release_speech_file
 from popup.speech_worker import (
     ARABIC_VOICE,
     configured_speech_rate, speech_rate_setting_key,
@@ -68,6 +68,7 @@ from popup.speech_worker import (
     speech_start_offset,
     speech_word_span,
     split_highlight_ranges,
+    load_joined_speech_cache,
 )
 
 log = logging.getLogger("harmony_translator.chat")
@@ -2229,6 +2230,37 @@ class ChatPanel(QWidget):
             start = 0
         if not speech_text.strip():
             return
+
+        # Whole-message coordinates for the joined disk cache. A word click
+        # still synthesizes/seeks the suffix in the live path, but the cache
+        # lookup uses the full message so a prior Read-aloud or prefetch makes
+        # every later word click instant, without a new synthesis request.
+        cache_first = readable_indexes[0]
+        cache_last = readable_indexes[-1]
+        cache_first_block = content_blocks[cache_first]
+        cache_first_text = speech_texts[cache_first]
+        cache_joined = "\n".join(
+            speech_texts[cache_first:cache_last + 1])
+        cache_leading = len(cache_joined) - len(cache_joined.lstrip())
+        cache_text = cache_joined[cache_leading:].rstrip()
+        cache_excluded = self._speech_excluded_offsets(
+            speech_texts, excluded_locals, cache_first, cache_last,
+            cache_leading, len(cache_text))
+        cache_document_start = (
+            cache_first_block.position()
+            + python_to_qt_position(cache_first_text, cache_leading)
+        )
+        if whole_message or not clicked_in_content:
+            cache_click_offset = 0
+        else:
+            block_prefix = (
+                sum(len(speech_texts[k])
+                    for k in range(cache_first, content_index))
+                + (content_index - cache_first)
+            )
+            cache_click_offset = max(
+                0, block_prefix + start_offset - cache_leading)
+
         word_start, word_end = speech_word_span(
             speech_text, speech_start_offset(speech_text, 0))
         if (
@@ -2268,6 +2300,15 @@ class ChatPanel(QWidget):
                             self._player.setPosition(start_tick // 10_000)
                             self._player.play()
                         return
+        if self._try_play_cached_message(
+            role,
+            cache_text,
+            cache_document_start,
+            cache_excluded,
+            marker_position,
+            cache_click_offset,
+        ):
+            return
         self._stop_speech()
         if self._speech_started_callback is not None:
             self._speech_started_callback()
@@ -2418,6 +2459,123 @@ class ChatPanel(QWidget):
         if self.sender() is self._speech_worker and self._speech_active:
             self._speech_boundaries[index] = boundaries
             self._update_speech_highlight(self._player.position())
+
+    def _try_play_cached_message(
+        self,
+        role: str,
+        speech_text: str,
+        document_start: int,
+        excluded_ranges: list,
+        message_start: int,
+        click_offset: int,
+    ) -> bool:
+        """Start a message from the joined disk cache, seeking to a word.
+
+        Returns True when a complete cached read was found and playback began;
+        False lets the normal synthesis path run. This is what makes repeated
+        word/background clicks in Chat instant and avoids re-synthesizing text
+        the app already prepared.
+        """
+        if not speech_text or not speech_text.strip():
+            return False
+        try:
+            settings = dict(self._settings_provider())
+            engine = str(settings.get("speech_engine", "edge"))
+            api_key = str(settings.get("gemini_key") or "")
+            if engine != "edge" or not speech_available(engine, api_key):
+                return False
+            target_language = str(settings.get("target_language", "ar"))
+            response_language = str(
+                settings.get("chat_reply_language", target_language)
+                if settings.get("chat_reply_language_only", False)
+                else target_language)
+            configured_voice = settings.get("speech_voice")
+            voice = (
+                configured_voice
+                if isinstance(configured_voice, str) and configured_voice
+                else ARABIC_VOICE
+            )
+            read_latin_words = bool(
+                settings.get("speech_read_latin_words", False))
+            if role == "user" and _LATIN_LETTER.search(speech_text):
+                read_latin_words = True
+            latin_only = (
+                bool(settings.get("speech_latin_only", False))
+                and response_language.casefold().split("-", 1)[0] == "ar"
+            )
+            joined = load_joined_speech_cache(
+                speech_text,
+                rate=DEFAULT_SPEECH_RATE,
+                voice=voice,
+                automatic_voice=bool(
+                    settings.get("automatic_speech_voice", False)),
+                target_language=response_language,
+                fast=bool(settings.get("fast_mode", True)),
+                read_latin_words=read_latin_words,
+                latin_only=latin_only,
+                glossary=(
+                    learn_latin_pairs(speech_text) if latin_only else None),
+                engine=engine,
+                gemini_api_key=api_key,
+                gemini_voice=str(
+                    settings.get("gemini_tts_voice") or "Kore"),
+            )
+            if not (isinstance(joined, tuple) and len(joined) == 2):
+                return False
+            audio, boundaries = joined
+            if (
+                not isinstance(audio, (bytes, bytearray))
+                or not isinstance(boundaries, list)
+                or not boundaries
+            ):
+                return False
+        except Exception:
+            log.exception("Chat cached-message probe failed")
+            return False
+
+        try:
+            path = create_speech_file(bytes(audio))
+        except OSError:
+            return False
+
+        start_ms = 0
+        initial_range = None
+        position = max(0, min(int(click_offset), len(speech_text)))
+        for start_tick, _duration, source_start, source_end in boundaries:
+            if source_start <= position < source_end:
+                start_ms = max(0, start_tick // 10_000)
+                initial_range = (source_start, source_end)
+                break
+        if initial_range is None:
+            first = boundaries[0]
+            initial_range = (first[2], first[3])
+
+        self._stop_speech()
+        if self._speech_started_callback is not None:
+            self._speech_started_callback()
+        self._speech_text = speech_text
+        self._speech_document_start = document_start
+        self._speech_excluded_ranges = excluded_ranges
+        self._speech_message_start = message_start
+        self._speech_resume_position = None
+        self._speech_resume_message_start = None
+        self._speech_index = 0
+        self._speech_paths = {0: path}
+        self._speech_boundaries = {0: boundaries}
+        self._speech_active = True
+        self._speech_paused = False
+        self._speech_error = None
+        self._speech_playing_stream = False
+        self._speech_stream_end_pending = False
+        self._speech_stream_recovered = False
+        self._speech_stream_failed = False
+        self._speech_last_position_ms = start_ms
+        self._speech_stream_recovery_attempts = 0
+        self._player.setPlaybackRate(self._speech_rate)
+        self._highlight_speech_range(*initial_range)
+        self._play_speech_segment(path, start_ms)
+        self._sync_speech_controls()
+        return True
 
     def _play_speech_segment(self, path: str, position_ms: int = 0) -> None:
         self._speech_playing_stream = False

@@ -135,7 +135,11 @@ def _next_job_item(job: _PooledEdgeJob):
 
 
 class _EdgeConnectionPool:
-    _IDLE_SECONDS = 300.0
+    # A reader often spends several minutes on one page before clicking a word
+    # or Read aloud. Keeping the warm WebSocket across that pause avoids a cold
+    # TLS/DRM handshake on the click; a connection the service has since closed
+    # is still detected and rebuilt by _ensure_ws/_handle's one reconnect.
+    _IDLE_SECONDS = 1800.0
 
     def __init__(self):
         self._loop = None
@@ -363,6 +367,24 @@ class _EdgeConnectionPool:
 
 _EDGE_POOL = _EdgeConnectionPool()
 
+# Background prefetch synthesis gets its OWN connection pool. A user click must
+# never queue behind a whole-page prefetch on the single sequential pool, and
+# cancelling a superseded prefetch must not close the warm socket that the next
+# interactive read would otherwise reuse. Sharing one pool made every click
+# that raced a prefetch pay a full reconnect/handshake (measured ~1s+).
+_EDGE_POOL_BACKGROUND = _EdgeConnectionPool()
+_POOL_KIND: ContextVar[str] = ContextVar(
+    "capio_edge_pool_kind", default="interactive")
+
+
+def _edge_pool_for_context() -> "_EdgeConnectionPool":
+    """The pool the current synthesis context should submit Edge jobs to."""
+    return (
+        _EDGE_POOL_BACKGROUND
+        if _POOL_KIND.get() == "background"
+        else _EDGE_POOL
+    )
+
 
 def warm_edge_tts_connection() -> None:
     """Establish the pooled Edge TTS connection in the background.
@@ -420,7 +442,7 @@ class _PooledCommunicate:
             job = _PooledEdgeJob(
                 part, self._voice, self._rate, self._boundary,
                 _EDGE_TTS_LANGUAGE.get())
-            _EDGE_POOL.submit(job)
+            _edge_pool_for_context().submit(job)
             part_bytes = 0
             try:
                 while True:
@@ -614,6 +636,10 @@ FIRST_CHUNK_LENGTH = 90
 # Retained for compatibility; continuous playback no longer cuts a short first
 # synthesis request because that boundary itself was audible.
 CONTINUOUS_FIRST_CHUNK_LENGTH = 240
+# Continuous Arabic reads peel a short sentence/clause-aware lead segment so
+# the first audio and the first seekable cache clip arrive quickly. The lead
+# never exceeds this many characters; the rest is bounded by MAX_CHUNK_LENGTH.
+SPEECH_LEAD_IN_LENGTH = 160
 MAX_CHUNK_LENGTH = 1200
 MAX_PARALLEL_SEGMENTS = 3
 CONTINUOUS_PREFETCH_SEGMENTS = 2
@@ -1049,6 +1075,110 @@ def _split_continuous_speech_text(text: str) -> list[str]:
     )
 
 
+def _first_complete_speech_sentence(text: str) -> str:
+    """Return the first sentence including its terminal mark, or ``""``.
+
+    A streamed translation only becomes a stable lead-in once a complete
+    sentence is present. Text without sentence-final punctuation is still an
+    unfinished thought and must not be prefetched as a lead.
+    """
+    match = re.search(r"[.!?؟…]+(?=\s|$)", text)
+    if match is None:
+        return ""
+    return text[:match.end()].strip()
+
+
+def _lead_in_break_index(text: str, cap: int = SPEECH_LEAD_IN_LENGTH) -> int:
+    """Choose where the short lead segment ends inside normalized speech text.
+
+    Prefer a clause/comma boundary so the voice does not take a full-stop
+    breath at the hand-off. Without a comma, end at the last sentence mark;
+    with no punctuation at all, cut on a word boundary near the cap.
+    """
+    window = text[:cap]
+    comma_ends = [match.end() for match in re.finditer(r"[,;،؛]", window)]
+    if comma_ends:
+        return comma_ends[-1]
+    sentence_ends = [match.end() for match in re.finditer(r"[.!?؟…]+", window)]
+    if sentence_ends:
+        return sentence_ends[-1]
+    space = window.rfind(" ")
+    if space > 0:
+        return space + 1
+    return min(cap, len(text))
+
+
+def _split_continuous_speech_segments(
+    text: str, *, arabic: bool
+) -> list[str]:
+    """Segment a continuous read into a fast lead plus bounded remainder.
+
+    Non-Arabic reads keep a single application segment (edge-tts handles its
+    own service byte limits); the lead-in split is an Arabic-read latency
+    optimization and must not split a single long foreign sentence at a comma.
+    """
+    whole_segments = _split_continuous_speech_text(text)
+    whole = whole_segments[0] if whole_segments else ""
+    if not whole:
+        return []
+    if not arabic or len(whole) <= SPEECH_LEAD_IN_LENGTH:
+        return [whole]
+    lead_end = _lead_in_break_index(whole)
+    lead = whole[:lead_end].strip()
+    remainder = whole[lead_end:].strip()
+    segments: list[str] = []
+    if lead:
+        segments.append(lead)
+    if remainder:
+        segments.extend(split_speech_text(
+            remainder,
+            max_length=MAX_CHUNK_LENGTH,
+            first_chunk_length=MAX_CHUNK_LENGTH,
+            preserve_sentence_punctuation=True,
+        ))
+    return segments or [whole]
+
+
+def _soften_lead_sentence_end(text: str) -> str:
+    """Turn the lead's last sentence stop into a comma for synthesis only.
+
+    The stored segment keeps its punctuation (and the highlight offsets), but
+    the voice should not produce a terminal fall at the artificial lead
+    boundary before the rest of the read.
+    """
+    marks = list(re.finditer(r"[.!?؟…]+", text))
+    if not marks:
+        return text
+    last = marks[-1]
+    return text[:last.start()] + "," + text[last.end():]
+
+
+def _join_mp3_segments(
+    parts: list[tuple[bytes, list]],
+) -> tuple[bytes, list]:
+    """Concatenate synthesized MP3 segments and shift boundary timestamps.
+
+    Edge boundary offsets are 100-nanosecond ticks from the start of each
+    segment's own audio. Joining the MP3 bytes therefore shifts every later
+    boundary by the decoded duration of the preceding audio, estimated from
+    the constant 48 kbps output format. Word indices are segment-local and are
+    left untouched; callers map them through the matching segment spans.
+    """
+    audio_parts: list[bytes] = []
+    joined_boundaries: list = []
+    offset_ticks = 0
+    for audio, boundaries in parts:
+        audio_parts.append(audio)
+        for start, duration, first_word, last_word in boundaries:
+            joined_boundaries.append((
+                start + offset_ticks, duration, first_word, last_word,
+            ))
+        offset_ticks += (
+            len(audio) * 8 * _TICKS_PER_SECOND // _MP3_BITRATE_BPS
+        )
+    return b"".join(audio_parts), joined_boundaries
+
+
 def speech_start_offset(text: str, position: int) -> int:
     """Return the clicked word's start, or the nearest word around the caret."""
     words = _word_spans(text)
@@ -1236,6 +1366,11 @@ class SpeechWorker(QThread):
 
     def run(self) -> None:
         self.synthesis_completed = False
+        # Prefetch-only synthesis is background work: route it to the separate
+        # pool so it can be cancelled without tearing down the interactive
+        # connection a click is about to use.
+        pool_token = _POOL_KIND.set(
+            "background" if self._prefetch_only else "interactive")
         if self._trace is not None:
             self._trace.mark(
                 "worker_started",
@@ -1276,6 +1411,7 @@ class SpeechWorker(QThread):
                 self._stream_server.close()
             if self.isInterruptionRequested():
                 self.cleanup_output()
+            _POOL_KIND.reset(pool_token)
 
     async def _synthesize(self) -> None:
         total = len(self._segments)
@@ -1504,7 +1640,7 @@ class SpeechWorker(QThread):
             if self._trace is not None:
                 self._trace.mark("continuous_stream_finished")
 
-    def _synthesis_text(self, text: str) -> str:
+    def _synthesis_text(self, text: str, segment_index: int = 0) -> str:
         """The exact text sent to the voice for one segment.
 
         The prefetch and the cache probes must call this too, or they hash a
@@ -1514,6 +1650,11 @@ class SpeechWorker(QThread):
             text, self._target_language)
         if self._foreign_pauses:
             synthesis_text = _with_foreign_pauses(synthesis_text)
+        if (
+            segment_index == 0
+            and self._target_language.split("-", 1)[0] == "ar"
+        ):
+            synthesis_text = _soften_lead_sentence_end(synthesis_text)
         return synthesis_text
 
     def _speech_fallback_voices(self, voice: str) -> tuple[str, ...]:
@@ -1540,7 +1681,7 @@ class SpeechWorker(QThread):
         """Synthesize one segment, cache its audio, and map word boundaries."""
         segment_started_ns = time.perf_counter_ns()
         text = self._segments[index]
-        synthesis_text = self._synthesis_text(text)
+        synthesis_text = self._synthesis_text(text, index)
         voice = (
             self._gemini_voice
             if self._engine == GEMINI_TTS_ENGINE
@@ -1972,6 +2113,70 @@ class SpeechWorker(QThread):
                     metadata_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def read_joined_cache(self) -> tuple[bytes, list] | None:
+        """Load every segment cache entry, join them, anchor to source offsets.
+
+        Returns ``(audio_bytes, boundaries)`` with boundary starts shifted onto
+        the joined-audio timeline and word ranges mapped through each segment's
+        spans plus this worker's ``source_offset``. Returns ``None`` when any
+        segment is missing or invalid, so callers fall back to synthesis. This
+        lets a completed/prefetched multi-segment read replay as one seekable
+        file and lets a word click seek without a new network request.
+        """
+        raw_parts: list[tuple[bytes, list]] = []
+        spans_by_segment: list[list] = []
+        for index in range(len(self._segments)):
+            segment = self._segments[index]
+            spans = self._segment_word_spans[index]
+            synthesis_text = self._synthesis_text(segment, index)
+            voice = (
+                self._gemini_voice
+                if self._engine == GEMINI_TTS_ENGINE
+                else self._segment_voices[index]
+            )
+            suffix = ".wav" if self._engine == GEMINI_TTS_ENGINE else ".mp3"
+            key = _cache_key(
+                synthesis_text,
+                voice,
+                self._rate,
+                ssml_language=self._ssml_language_for_segment(
+                    synthesis_text, voice),
+                engine=self._engine,
+            )
+            hit = (
+                self._read_cache(key, suffix=suffix)
+                if suffix != ".mp3"
+                else self._read_cache(key)
+            )
+            if hit is None:
+                return None
+            audio, cached_boundaries = hit
+            if not all(
+                0 <= first_word < last_word <= len(spans)
+                for _start, _duration, first_word, last_word
+                in cached_boundaries
+            ):
+                return None
+            raw_parts.append((audio, cached_boundaries))
+            spans_by_segment.append(spans)
+
+        joined_audio, joined_word_boundaries = _join_mp3_segments(raw_parts)
+        boundaries: list[tuple[int, int, int, int]] = []
+        cursor = 0
+        for segment_index, (_audio, cached) in enumerate(raw_parts):
+            spans = spans_by_segment[segment_index]
+            for start, duration, first_word, last_word in (
+                joined_word_boundaries[cursor:cursor + len(cached)]
+            ):
+                boundaries.append((
+                    start,
+                    duration,
+                    spans[first_word][0] + self._source_offset,
+                    spans[last_word - 1][1] + self._source_offset,
+                ))
+            cursor += len(cached)
+        return joined_audio, boundaries
 
     def cleanup_output(self) -> None:
         """Release playback files and register locked ones for periodic retry."""
@@ -2718,7 +2923,8 @@ def _speech_segments_with_voices(
         plan = build_latin_only_speech(text, glossary)
         synthesis_text = plan.text
         if continuous:
-            segments = _split_continuous_speech_text(synthesis_text)
+            segments = _split_continuous_speech_segments(
+                synthesis_text, arabic=True)
         else:
             segments = split_speech_text(
                 synthesis_text, first_chunk_length=first_chunk_length)
@@ -2744,7 +2950,8 @@ def _speech_segments_with_voices(
         # Keep mixed scripts in one request to avoid hand-offs at transitions.
         synthesis_text = _normalize_latin_speech_text(text)
         if continuous:
-            segments = _split_continuous_speech_text(synthesis_text)
+            segments = _split_continuous_speech_segments(
+                synthesis_text, arabic=True)
         else:
             segments = split_speech_text(
                 synthesis_text, first_chunk_length=first_chunk_length)
@@ -2836,7 +3043,8 @@ def _speech_segments_with_voices(
 
         spoken_text = "".join(parts)
         if continuous:
-            segments = _split_continuous_speech_text(spoken_text)
+            segments = _split_continuous_speech_segments(
+                spoken_text, arabic=True)
         else:
             segments = split_speech_text(
                 spoken_text, first_chunk_length=first_chunk_length)
@@ -2856,7 +3064,8 @@ def _speech_segments_with_voices(
         # and normalize the full text exactly like the mixed-script path, so
         # run edges can never glue two words into one unmappable token.
         combined = _normalize_latin_speech_text(text)
-        segments = _split_continuous_speech_text(combined)
+        segments = _split_continuous_speech_segments(
+            combined, arabic=False)
         segment_spans = _segment_word_spans(text, segments)
         run_voice = chosen_voice()
         return segments, [run_voice] * len(segments), segment_spans
@@ -3178,3 +3387,47 @@ def _match_synthesis_boundary_span(
     return _match_boundary_span(
         boundary_text, source_text, source_spans, next_word_index,
         with_index=with_index)
+
+
+def load_joined_speech_cache(
+    text: str,
+    *,
+    source_offset: int = 0,
+    rate: float = DEFAULT_SPEECH_RATE,
+    voice: str = ARABIC_VOICE,
+    automatic_voice: bool = False,
+    target_language: str = "ar",
+    read_latin_words: bool = False,
+    fast: bool = True,
+    engine: str = "edge",
+    gemini_api_key: str = "",
+    gemini_voice: str = "Kore",
+    latin_only: bool = False,
+    glossary: dict | None = None,
+):
+    """Build the playback segment plan and return its joined disk cache.
+
+    Returns ``(audio_bytes, boundaries)`` or ``None`` when any segment is not
+    cached. This is a module-level helper so UI callers can probe the cache
+    without going through the playback ``SpeechWorker`` name that tests and
+    future callers may replace.
+    """
+    worker = SpeechWorker(
+        text,
+        None,
+        rate=rate,
+        source_offset=source_offset,
+        voice=voice,
+        automatic_voice=automatic_voice,
+        target_language=target_language,
+        fast=fast,
+        continuous_stream=True,
+        stream_audio=False,
+        read_latin_words=read_latin_words,
+        engine=engine,
+        gemini_api_key=gemini_api_key,
+        gemini_voice=gemini_voice,
+        latin_only=latin_only,
+        glossary=glossary,
+    )
+    return worker.read_joined_cache()
