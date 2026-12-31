@@ -78,6 +78,29 @@ class TestChatSpeechScrollFollow(unittest.TestCase):
         self.assertFalse(handled)  # default scrolling still happens
         self.assertTrue(panel._speech_follow_suspended)
         self.assertTrue(panel._speech_follow_resume_timer.isActive())
+        self.assertEqual(panel._speech_follow_resume_timer.interval(), 2000)
+
+    def test_hover_move_restarts_idle_while_browsing(self):
+        panel = self.panel
+        panel._speech_follow_suspended = True
+        panel._speech_follow_resume_timer.stop()
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(8, 8),
+            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier)
+        panel.eventFilter(panel.transcript.viewport(), move)
+        self.assertTrue(panel._speech_follow_resume_timer.isActive())
+
+    def test_drag_move_does_not_arm_idle_before_release(self):
+        panel = self.panel
+        panel._speech_follow_suspended = True
+        panel._speech_follow_resume_timer.stop()
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(8, 8),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier)
+        panel.eventFilter(panel.transcript.viewport(), move)
+        self.assertFalse(panel._speech_follow_resume_timer.isActive())
 
     def test_press_begins_and_release_schedules_resume(self):
         from PySide6.QtGui import QMouseEvent

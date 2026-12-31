@@ -279,7 +279,9 @@ class ChatPanel(QWidget):
         self._last_highlight_cursor: QTextCursor | None = None
         self._speech_follow_resume_timer = QTimer(self)
         self._speech_follow_resume_timer.setSingleShot(True)
-        self._speech_follow_resume_timer.setInterval(420)
+        # Long enough to browse/read after the last wheel notch or pointer
+        # movement; the view snaps back to the spoken word after this idle gap.
+        self._speech_follow_resume_timer.setInterval(2000)
         self._speech_follow_resume_timer.timeout.connect(
             self._resume_speech_follow)
         self._speech_rate = self._configured_speech_rate(
@@ -415,6 +417,9 @@ class ChatPanel(QWidget):
             self.input, self.input.viewport(),
         ):
             widget.installEventFilter(self)
+        # Deliver no-button hover moves too, so the idle snap-back can stay
+        # deferred while the user moves the pointer over the transcript.
+        self.transcript.viewport().setMouseTracking(True)
         self._audio_output = QAudioOutput(self)
         configure_playback_volume(self._audio_output)
         self._player = QMediaPlayer(self)
@@ -884,10 +889,14 @@ class ChatPanel(QWidget):
     def _note_speech_wheel_scroll(self) -> None:
         """Keep follow detached while wheel events arrive; snap when idle."""
         self._speech_follow_suspended = True
+        self._poke_speech_follow_idle()
+
+    def _poke_speech_follow_idle(self) -> None:
+        """Restart the idle window after a wheel notch or pointer movement."""
         self._speech_follow_resume_timer.start()
 
     def _schedule_speech_follow_resume(self) -> None:
-        """Mouse release: let selection/click handling finish, then snap."""
+        """Left-drag selection release: finish selection/click, then snap."""
         QTimer.singleShot(120, self._resume_speech_follow)
 
     def _resume_speech_follow(self) -> None:
@@ -1170,10 +1179,20 @@ class ChatPanel(QWidget):
                 if event.button() in (
                         Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
                     self._begin_speech_follow_interaction()
+            elif event_type == QEvent.Type.MouseMove and isinstance(event, QMouseEvent):
+                # Hover movement while detached resets the idle window; moves
+                # during an active button drag (selection) are ignored.
+                if (event.buttons() == Qt.MouseButton.NoButton
+                        and self._speech_follow_suspended):
+                    self._poke_speech_follow_idle()
             elif event_type == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
-                if event.button() in (
-                        Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    # Text selection / click: return shortly after release.
                     self._schedule_speech_follow_resume()
+                elif event.button() == Qt.MouseButton.MiddleButton:
+                    # Middle-button browsing: stay free, snap back after the
+                    # wheel/pointer has been idle for the configured delay.
+                    self._note_speech_wheel_scroll()
         if (
             watched in (self.transcript.viewport(), self.input.viewport())
             and event.type() == QEvent.Type.MouseButtonRelease
