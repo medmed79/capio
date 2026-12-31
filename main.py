@@ -829,6 +829,7 @@ class MainWindow(QMainWindow):
         self._chat_dock_size_initialized = False
         self._chat_title_bar: QWidget | None = None
         self._chat_close_button: QToolButton | None = None
+        self._chat_page_label: QLabel | None = None
         self._chat_last_seconds: float | None = None
         self.popups: list[TranslatePopup] = []
         # Checkable menu actions behind the main-toolbar From/To language
@@ -2370,6 +2371,7 @@ class MainWindow(QMainWindow):
 
     def _sync_book_ui(self) -> None:
         self._sync_file_actions()
+        self._update_chat_page_indicator()
         book = self.current_book()
         if book is None or not book.has_doc():
             return
@@ -4105,6 +4107,16 @@ class MainWindow(QMainWindow):
             title = QLabel("Chat", self._chat_title_bar)
             title.setObjectName("chatDockTitle")
             title_layout.addWidget(title)
+            # Persistent "Page n / total" indicator, mirroring the translation
+            # popup's page pill, so the current page stays visible in Chat Tr.
+            self._chat_page_label = QLabel("", self._chat_title_bar)
+            self._chat_page_label.setObjectName("chatDockPageLabel")
+            self._chat_page_label.setAlignment(
+                Qt.AlignmentFlag.AlignCenter)
+            self._chat_page_label.setToolTip(
+                "Current page / pages in this book")
+            self._chat_page_label.setVisible(False)
+            title_layout.addWidget(self._chat_page_label)
             self._chat_model_label = QLabel("", self._chat_title_bar)
             self._chat_model_label.setObjectName("chatDockModelLabel")
             self._chat_model_label.setAlignment(
@@ -4160,6 +4172,7 @@ class MainWindow(QMainWindow):
             self._chat_dock = dock
         self._apply_chat_theme()
         self._update_chat_model_label()
+        self._update_chat_page_indicator()
         self._chat_panel.set_translation_context(next(
             (
                 popup._translation_text.strip()
@@ -4203,6 +4216,28 @@ class MainWindow(QMainWindow):
     def _restore_chat_dock_visibility(self) -> None:
         if self.settings.get("chat_dock_open", False):
             self.chat_button.setChecked(True)
+
+    def _update_chat_page_indicator(self) -> None:
+        """Keep the Chat header's Page n / total pill in sync with the reader."""
+        label = getattr(self, "_chat_page_label", None)
+        if label is None:
+            return
+        book = self.current_book()
+        if book is None or not book.has_doc():
+            label.clear()
+            label.setVisible(False)
+            return
+        total = book.page_count()
+        page = book.current_page()
+        if total <= 0 or not 0 <= page < total:
+            label.clear()
+            label.setVisible(False)
+            return
+        text = f"Page {page + 1} / {total}"
+        if label.text() != text:
+            label.setText(text)
+        label.setToolTip(f"Page {page + 1} of {total}")
+        label.setVisible(True)
 
     def _update_chat_model_label(self) -> None:
         label = getattr(self, "_chat_model_label", None)
@@ -4270,6 +4305,16 @@ class MainWindow(QMainWindow):
                 "background: transparent; border: none;")
             if model_label.styleSheet() != model_label_style:
                 model_label.setStyleSheet(model_label_style)
+        page_label = self._chat_title_bar.findChild(
+            QLabel, "chatDockPageLabel")
+        if page_label is not None:
+            page_label_style = (
+                f"color: {colors['text']}; font-size: 12px; font-weight: 600;"
+                f"background-color: {colors['surface_hover']};"
+                f"border: 1px solid {colors['border']};"
+                "border-radius: 9px; padding: 1px 8px;")
+            if page_label.styleSheet() != page_label_style:
+                page_label.setStyleSheet(page_label_style)
         close_button_style = (
             "QToolButton#chatDockCloseButton { "
             f"background-color: {colors['toolbar']}; color: {colors['muted']}; "
