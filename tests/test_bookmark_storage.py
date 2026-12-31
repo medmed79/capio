@@ -23,30 +23,59 @@ class TestBookmarkStorage(_TempSettingsCase):
         source.rename(moved)
         self.assertEqual(BookmarkStore(str(moved)).pages, {1, 7})
 
-    def test_sidecar_recovers_without_user_profile_records(self):
+    def test_no_sidecar_files_are_created_next_to_book(self):
         source = self.source()
         store = BookmarkStore(str(source))
         store.save({3})
-        shutil.rmtree(store.directory)
-        recovered = BookmarkStore(str(source))
-        self.assertTrue(recovered.exists)
-        self.assertEqual(recovered.pages, {3})
+        self.assertFalse(store.sidecar_path.exists())
+        self.assertFalse(store.sidecar_backup_path.exists())
+        # The central content-addressed record still persists the bookmark.
+        self.assertEqual(BookmarkStore(str(source)).pages, {3})
 
     def test_corrupt_primary_uses_backup(self):
         store = BookmarkStore(str(self.source()))
         store.save({1})
         store.save({1, 2})
-        store.sidecar_path.unlink()
-        store.sidecar_path.with_suffix(".json.bak").unlink()
+        self.assertFalse(store.sidecar_path.exists())
         store.record_path.write_text("broken JSON")
         self.assertEqual(BookmarkStore(str(store.source)).pages, {1})
 
-    def test_corrupt_one_copy_recovers_latest_from_other_copy(self):
-        store = BookmarkStore(str(self.source()))
-        store.save({1})
-        store.save({1, 2})
-        store.record_path.write_text("broken JSON")
-        self.assertEqual(BookmarkStore(str(store.source)).pages, {1, 2})
+    def test_legacy_sidecar_is_imported_then_removed(self):
+        import hashlib
+        import json
+
+        source = self.source()
+        identity = hashlib.sha256(source.read_bytes()).hexdigest()
+        legacy = source.with_name(source.name + ".capio-bookmarks.json")
+        legacy.write_text(json.dumps({
+            "version": 1,
+            "document": identity,
+            "marks": {"3": {"marked": True, "updated": 123}},
+        }), encoding="utf-8")
+
+        store = BookmarkStore(str(source))
+        self.assertEqual(store.pages, {3})
+        # Marks were promoted into the central record.
+        self.assertTrue(store.record_path.exists())
+        self.assertEqual(BookmarkStore(str(source)).pages, {3})
+        # The next-to-book sidecar (and any backup) is cleaned up.
+        self.assertFalse(legacy.exists())
+        self.assertFalse(store.sidecar_backup_path.exists())
+
+    def test_foreign_legacy_sidecar_is_left_untouched(self):
+        import json
+
+        source = self.source()
+        legacy = source.with_name(source.name + ".capio-bookmarks.json")
+        legacy.write_text(json.dumps({
+            "version": 1,
+            "document": "0" * 64,
+            "marks": {"9": {"marked": True, "updated": 1}},
+        }), encoding="utf-8")
+
+        store = BookmarkStore(str(source))
+        self.assertFalse(store.exists)
+        self.assertTrue(legacy.exists())
 
     def test_removed_bookmark_does_not_return_from_backup_or_stale_window(self):
         source = str(self.source())

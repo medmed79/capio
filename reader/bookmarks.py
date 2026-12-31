@@ -1,8 +1,12 @@
-"""Durable, portable bookmarks, independent of session/settings snapshots.
+"""Durable, content-addressed bookmarks in the user's Capio directory.
 
-Each book has a content-addressed record in the user's Capio directory and a
-sidecar next to the source. Neither belongs to the application installation.
-Per-page timestamps merge edits from two windows, including explicit removals.
+Each book has a content-addressed record keyed by the SHA-256 of its bytes, so
+renaming or moving the file keeps its marks. Per-page timestamps merge edits
+from two windows, including explicit removals. New saves write only this
+central record and its backup; they never create files next to the user's
+books. Older versions also wrote a ``<book>.capio-bookmarks.json`` sidecar
+beside the source — such files are imported into the central record once and
+then removed.
 """
 from __future__ import annotations
 
@@ -28,9 +32,12 @@ class BookmarkStore:
         self.directory = settings.SETTINGS_PATH.parent / "Capio" / "Bookmarks"
         self.record_path = self.directory / (self.identity + ".json")
         self.sidecar_path = self.source.with_name(self.source.name + ".capio-bookmarks.json")
+        self.sidecar_backup_path = self.sidecar_path.with_suffix(
+            self.sidecar_path.suffix + ".bak")
         self.marks: dict[str, dict] = {}
         self.exists = False
         self.pages = self._load()
+        self._migrate_legacy_sidecar()
 
     def _read(self, path: Path) -> dict | None:
         try:
@@ -66,6 +73,39 @@ class BookmarkStore:
                         self.marks[page] = mark
         return {int(page) for page, mark in self.marks.items() if mark["marked"]}
 
+    def _legacy_sidecar_files(self) -> list[Path]:
+        return [path for path in (self.sidecar_path, self.sidecar_backup_path)
+                if path.exists()]
+
+    def _migrate_legacy_sidecar(self) -> None:
+        """Import an old next-to-book sidecar once, then remove it.
+
+        Files whose ``document`` identity does not match this book (for example
+        a sidecar left by an older file that has since been replaced) are left
+        untouched. Migration failures never block opening or bookmarking.
+        """
+        try:
+            legacy = self._legacy_sidecar_files()
+            if not legacy:
+                return
+            if not any(self._read(path) is not None for path in legacy):
+                return
+            if self._read(self.record_path) is None and self.marks:
+                self.record_path.parent.mkdir(parents=True, exist_ok=True)
+                data = {"version": 1, "document": self.identity, "marks": self.marks}
+                settings._write_json_atomically(self.record_path, data)
+            for path in legacy:
+                try:
+                    path.unlink()
+                except OSError:
+                    log.warning(
+                        "Could not remove legacy bookmark sidecar %s",
+                        path, exc_info=True)
+        except OSError:
+            log.warning(
+                "Legacy bookmark migration failed for %s",
+                self.source, exc_info=True)
+
     def save(self, pages: set[int]) -> set[int]:
         """Commit only this window's edits, preserving other windows' marks."""
         edits = self.pages ^ pages
@@ -78,24 +118,23 @@ class BookmarkStore:
             for page in edits:
                 self.marks[str(page)] = {"marked": page in pages, "updated": updated}
             data = {"version": 1, "document": self.identity, "marks": self.marks}
-            successes = 0
-            errors = []
-            for path in (self.record_path, self.sidecar_path):
-                try:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    # Preserve the latest valid primary before replacing it.
-                    previous = self._read(path)
-                    if previous is not None:
-                        settings._write_json_atomically(
-                            path.with_suffix(path.suffix + ".bak"),
-                            {"version": 1, "document": self.identity, "marks": previous})
-                    settings._write_json_atomically(path, data)
-                    successes += 1
-                except OSError as error:
-                    errors.append(error)
-                    log.warning("Could not save bookmarks to %s", path, exc_info=True)
-            if not successes:
-                raise OSError("Could not save bookmarks to either location") from errors[-1]
+            try:
+                self.record_path.parent.mkdir(parents=True, exist_ok=True)
+                # Preserve the latest valid primary before replacing it.
+                previous = self._read(self.record_path)
+                if previous is not None:
+                    settings._write_json_atomically(
+                        self.record_path.with_suffix(self.record_path.suffix + ".bak"),
+                        {"version": 1, "document": self.identity, "marks": previous})
+                settings._write_json_atomically(self.record_path, data)
+            except OSError as error:
+                log.warning(
+                    "Could not save bookmarks to %s",
+                    self.record_path, exc_info=True)
+                raise OSError("Could not save bookmarks") from error
+            # The central record is current; remove any older next-to-book
+            # sidecar so the user's book folder stays clean after a toggle too.
+            self._migrate_legacy_sidecar()
             self.exists = True
             self.pages = {int(page) for page, mark in self.marks.items() if mark["marked"]}
             return set(self.pages)
