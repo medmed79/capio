@@ -93,30 +93,68 @@ class PageLabel(QLabel):
         self.setStyleSheet("QLabel { background: white; border: 1px solid #d5dee9; }")
         self._origin = QPoint()
         self._band: QRubberBand | None = None
+        # Explicit drag state (the rubber band's isVisible() is false until the
+        # page label itself is shown, e.g. in offscreen tests).
+        self._dragging = False
+        # A right-click pressed during a left-drag revokes the pending
+        # translation selection; the next left press starts a fresh gesture.
+        self._drag_cancelled = False
+        self._suppress_context_menu = False
+
+    def _cancel_drag(self) -> None:
+        self._drag_cancelled = True
+        # The right click is the cancel chord, not a request for the page menu.
+        self._suppress_context_menu = True
+        if self._band is not None:
+            self._band.hide()
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._drag_cancelled = False
+            self._suppress_context_menu = False
             self._origin = e.position().toPoint()
             if self._band is None:
                 self._band = QRubberBand(QRubberBand.Shape.Rectangle, self)
             self._band.setGeometry(QRect(self._origin, e.position().toPoint()).normalized())
             self._band.show()
+        elif e.button() == Qt.MouseButton.RightButton and self._dragging:
+            # Right button while the left-drag selection is active cancels it
+            # instead of opening the page context menu.
+            self._cancel_drag()
+            e.accept()
+            return
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
-        if self._band and self._band.isVisible():
+        # Belt-and-suspenders for the chord when the right press was consumed
+        # elsewhere: both buttons held while dragging cancels the selection.
+        if ((e.buttons() & Qt.MouseButton.LeftButton)
+                and (e.buttons() & Qt.MouseButton.RightButton)
+                and not self._drag_cancelled):
+            self._cancel_drag()
+        if self._dragging and not self._drag_cancelled:
             self._band.setGeometry(QRect(self._origin, e.position().toPoint()).normalized())
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.MouseButton.LeftButton and self._band:
+        if e.button() == Qt.MouseButton.LeftButton and self._dragging:
+            cancelled = self._drag_cancelled
+            self._dragging = False
             self._band.hide()
             rect = QRect(self._origin, e.position().toPoint()).normalized()
-            if rect.width() > 8 and rect.height() > 8 and self.pixmap() and not self.pixmap().isNull():
+            if (not cancelled and rect.width() > 8 and rect.height() > 8
+                    and self.pixmap() and not self.pixmap().isNull()):
                 self.selected.emit(self.page_index, rect)
+            self._drag_cancelled = False
         super().mouseReleaseEvent(e)
 
     def contextMenuEvent(self, event) -> None:
+        if self._suppress_context_menu:
+            # Consume the right-click release that ended the cancel chord.
+            self._suppress_context_menu = False
+            event.accept()
+            return
         self.contextRequested.emit(self.page_index, event.globalPos())
         event.accept()
 
