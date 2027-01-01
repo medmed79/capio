@@ -18,15 +18,27 @@ class FakeAudioOutput:
 
 
 class SystemVolumePolicyTest(unittest.TestCase):
-    def test_audio_output_volume_is_left_untouched(self):
-        from config.settings import configure_playback_volume
+    def test_configure_applies_the_shared_multiplier(self):
+        from config.settings import (
+            configure_playback_volume, set_playback_volume,
+        )
 
         output = FakeAudioOutput()
-
-        with mock.patch.object(output, "setVolume", wraps=output.setVolume) as set_volume:
+        set_playback_volume(0.4)
+        try:
             configure_playback_volume(output)
-        self.assertEqual(output.volume, 0.25)
-        set_volume.assert_not_called()
+        finally:
+            set_playback_volume(1.0)
+        self.assertAlmostEqual(output.volume, 0.4)
+
+    def test_configure_ignores_outputs_without_set_volume(self):
+        from config.settings import configure_playback_volume
+
+        class NoVolume:
+            pass
+
+        # Must not raise for test doubles / alternate backends.
+        configure_playback_volume(NoVolume())
 
     def test_volume_is_never_saved_or_restored(self):
         from config import settings as settings_module

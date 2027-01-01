@@ -252,6 +252,9 @@ DEFAULTS = {
     "speech_rate_arabic": 1.0,
     "speech_rate_other": 1.0,
     "chat_speech_rate": 1.0,
+    # In-app playback volume as a percentage (0..100). Applied as a multiplier
+    # to every QAudioOutput; 100 keeps Qt's full output unchanged.
+    "speech_volume": 100,
     "speech_voice": "ar-SA-ZariyahNeural",
     "automatic_speech_voice": False,
     "speech_read_latin_words": False,
@@ -285,12 +288,47 @@ DEFAULTS = {
 SETTINGS_PATH = Path.home() / ".harmony_translator.json"
 
 
-def configure_playback_volume(audio_output) -> None:
-    """Leave volume and mute untouched; the user controls them in Windows.
+# Process-wide playback gain (0..1) applied to every QAudioOutput. The
+# persisted preference is settings["speech_volume"] (0..100); the reader
+# pushes it here and to already-open players. 1.0 is Qt's full output, i.e.
+# the historical behaviour before the in-app volume slider was added.
+_PLAYBACK_VOLUME = 1.0
 
-    Shared by the reader, floating popup and chat player. In particular, do
-    not restore a saved value or force full volume when creating a player.
+
+def playback_volume_fraction(settings: dict | None = None) -> float:
+    """Return the saved volume as a 0..1 multiplier, clamped and validated."""
+    raw = (
+        settings.get("speech_volume", 100)
+        if isinstance(settings, dict)
+        else DEFAULTS.get("speech_volume", 100)
+    )
+    try:
+        percent = float(raw)
+    except (TypeError, ValueError):
+        percent = 100.0
+    return max(0.0, min(1.0, percent / 100.0))
+
+
+def set_playback_volume(fraction: float) -> None:
+    """Set the process-wide multiplier used when configuring new outputs."""
+    global _PLAYBACK_VOLUME
+    try:
+        _PLAYBACK_VOLUME = max(0.0, min(1.0, float(fraction)))
+    except (TypeError, ValueError):
+        _PLAYBACK_VOLUME = 1.0
+
+
+def configure_playback_volume(audio_output) -> None:
+    """Apply the shared in-app volume multiplier to a new audio output.
+
+    The multiplier stays 1.0 unless the user moves the toolbar slider, so the
+    OS mixer remains the master volume and existing behaviour is unchanged at
+    the default setting. Test doubles/backends without setVolume are ignored.
     """
+    try:
+        audio_output.setVolume(_PLAYBACK_VOLUME)
+    except (AttributeError, TypeError, ValueError):
+        pass
 
 
 def _custom_providers_path() -> Path:

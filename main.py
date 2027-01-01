@@ -103,7 +103,8 @@ from PySide6.QtWidgets import (
 )
 
 from config.settings import (
-    SettingsLoadError, copy_settings, load, resolve_model, save,
+    SettingsLoadError, copy_settings, load, playback_volume_fraction,
+    resolve_model, save, set_playback_volume,
 )
 from config.version import APP_VERSION
 from popup.worker import PageTranslationWorker, TranslateWorker
@@ -939,7 +940,10 @@ class MainWindow(QMainWindow):
         add_action("🔍 −", self.zoom_out, "Zoom out")
         add_action("🔍 +", self.zoom_in, "Zoom in")
 
-        self.zoom_combo = QComboBox()
+        # The zoom percentage box was removed from the toolbar (the −/+ and
+        # Fit controls already cover zoom). Keep the combo alive but hidden:
+        # zoom sync, zoom-to and existing logic still read/write its text.
+        self.zoom_combo = QComboBox(self)
         self.zoom_combo.setEditable(True)
         self.zoom_combo.setToolTip("Zoom % — pick or type a number")
         self.zoom_combo.addItems(ZOOM_PRESETS)
@@ -947,7 +951,19 @@ class MainWindow(QMainWindow):
         self.zoom_combo.setFixedWidth(84)
         self.zoom_combo.activated.connect(lambda _i: self._on_zoom_chosen())
         self.zoom_combo.lineEdit().returnPressed.connect(self._on_zoom_chosen)
-        bar.addWidget(self.zoom_combo)
+        self.zoom_combo.hide()
+
+        # Toolbar playback-volume control (also drives the Chat player).
+        set_playback_volume(playback_volume_fraction(self.settings))
+        from ui.volume_control import VolumeToolButton
+        self.volume_button = VolumeToolButton(
+            int(self.settings.get("speech_volume", 100)), self)
+        self.volume_button.volumeChanged.connect(self._on_volume_changed)
+        bar.addWidget(self.volume_button)
+        self._volume_save_timer = QTimer(self)
+        self._volume_save_timer.setSingleShot(True)
+        self._volume_save_timer.setInterval(400)
+        self._volume_save_timer.timeout.connect(self._save_volume_setting)
 
         self.fit_button = QToolButton(self)
         self.fit_button.setText("⛶  Fit")
@@ -2521,6 +2537,38 @@ class MainWindow(QMainWindow):
         book = self.current_book()
         if book and book.has_doc():
             book.scroll_to_page(book.current_page() + 1)
+
+    def _on_volume_changed(self, percent: int) -> None:
+        percent = max(0, min(100, int(percent)))
+        self.settings["speech_volume"] = percent
+        fraction = percent / 100.0
+        set_playback_volume(fraction)
+        self._apply_playback_volume_to_outputs(fraction)
+        # A slider drag emits many values; persist once movement settles.
+        self._volume_save_timer.start()
+
+    def _save_volume_setting(self) -> None:
+        try:
+            save(self.settings)
+        except (OSError, TypeError, ValueError):
+            logging.exception("Could not save playback volume")
+
+    def _apply_playback_volume_to_outputs(self, fraction: float) -> None:
+        """Push the chosen volume to already-created popup and Chat outputs."""
+        for popup in list(getattr(self, "popups", []) or []):
+            output = getattr(popup, "_audio_output", None)
+            if output is not None:
+                try:
+                    output.setVolume(fraction)
+                except RuntimeError:
+                    pass  # underlying C++ object was already deleted
+        chat_panel = getattr(self, "_chat_panel", None)
+        output = getattr(chat_panel, "_audio_output", None)
+        if output is not None:
+            try:
+                output.setVolume(fraction)
+            except RuntimeError:
+                pass
 
     def zoom_in(self):
         book = self.current_book()

@@ -63,7 +63,10 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QVBoxLayout,
 )
 
-from config.settings import SettingsLoadError, load, save
+from config.settings import (
+    SettingsLoadError, load, playback_volume_fraction, save,
+    set_playback_volume,
+)
 from config.version import APP_VERSION
 from ui.file_drop import local_document_paths
 
@@ -632,6 +635,8 @@ class FloatButton(QDialog):
             | Qt.WindowType.WindowStaysOnTopHint,
         )
         self.settings = load()
+        # Honour the reader toolbar's persisted playback volume in the float.
+        set_playback_volume(playback_volume_fraction(self.settings))
         self._settings_load_error_logged = False
         self.popups: list[TranslatePopup] = []
         self._drag_from: QPoint | None = None
