@@ -97,7 +97,7 @@ from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame,
     QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QInputDialog, QPushButton, QTabWidget, QTextEdit, QToolBar,
+    QInputDialog, QPushButton, QTabBar, QTabWidget, QTextEdit, QToolBar,
     QToolButton, QVBoxLayout, QSizePolicy,
     QWidget, QSpinBox,
 )
@@ -557,6 +557,33 @@ MAIN_W, MAIN_H = 1803, 1044
 
 from ui.settings_dialog import SettingsDialog  # noqa: F401  (re-exported)
 from ui.context_menu import style_context_menu
+
+
+class _FixedWidthTabBar(QTabBar):
+    """Tab bar whose tabs all share one fixed width.
+
+    The width is enforced through ``tabSizeHint`` rather than only a
+    stylesheet ``width`` rule, so an exceptionally long book title (or a
+    theme stylesheet that omits the width) can never stretch a tab. Titles are
+    right-elided by the bar; the full path is in the tab tooltip.
+    """
+
+    def __init__(self, fixed_width: int = 240, parent=None):
+        super().__init__(parent)
+        self._fixed_width = int(fixed_width)
+        self.setElideMode(Qt.TextElideMode.ElideRight)
+        self.setUsesScrollButtons(True)
+        self.setExpanding(False)
+
+    def _fixed_hint(self, hint: QSize) -> QSize:
+        hint.setWidth(self._fixed_width)
+        return hint
+
+    def tabSizeHint(self, index: int) -> QSize:
+        return self._fixed_hint(super().tabSizeHint(index))
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        return self._fixed_hint(super().minimumTabSizeHint(index))
 
 
 class _TabCloseDot(QWidget):
@@ -1197,16 +1224,13 @@ class MainWindow(QMainWindow):
 
         # Tab Widget
         self.tabs = QTabWidget()
+        # Installed before any tab is added: every tab keeps one fixed width
+        # regardless of how long the book title is.
+        self.tabs.setTabBar(_FixedWidthTabBar(self.TAB_FIXED_WIDTH))
         self._sync_file_actions()
         self.tabs.setTabsClosable(True)
         self.tabs.setMovable(True)
         self.tabs.setDocumentMode(True)
-        # Fixed-width tabs: elide long titles instead of stretching, keep the
-        # bar compact with scroll buttons when many books are open.
-        _tab_bar = self.tabs.tabBar()
-        _tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
-        _tab_bar.setUsesScrollButtons(True)
-        _tab_bar.setExpanding(False)
         self.tabs.tabCloseRequested.connect(self._close_tab)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.tabBar().tabMoved.connect(lambda _s, _t: self._save_session_soon())

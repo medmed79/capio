@@ -111,6 +111,18 @@ class TestToolbarLanguageButtons(unittest.TestCase):
         self.assertEqual(bar.elideMode(), Qt.TextElideMode.ElideRight)
         self.assertFalse(bar.expanding())
 
+        # Even an exceptionally long title cannot grow the tab's size hint.
+        from PySide6.QtWidgets import QWidget
+
+        win.tabs.addTab(QWidget(), "Short title")
+        win.tabs.addTab(
+            QWidget(),
+            "Encyclopaedia of Mathematics — A very long title " * 4)
+        for index in range(win.tabs.count()):
+            self.assertEqual(
+                bar.tabSizeHint(index).width(),
+                MainWindow.TAB_FIXED_WIDTH)
+
 
 if __name__ == "__main__":
     unittest.main()
