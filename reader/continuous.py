@@ -8,9 +8,9 @@ import time
 from typing import NamedTuple
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, Signal, QThread, QTimer
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QCursor, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QLabel, QRubberBand, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QLabel, QRubberBand, QScrollArea, QVBoxLayout, QWidget,
 )
 
 log = logging.getLogger("harmony_translator.reader.continuous")
@@ -100,6 +100,43 @@ class PageLabel(QLabel):
         # translation selection; the next left press starts a fresh gesture.
         self._drag_cancelled = False
         self._suppress_context_menu = False
+        # Ctrl + left-drag pans the scroll area (hand tool) instead of making
+        # a translation selection. The scrollbars are injected by the reader.
+        self._panning = False
+        self._pan_start = QPoint()
+        self._pan_h0 = 0
+        self._pan_v0 = 0
+        self._pan_hbar = None
+        self._pan_vbar = None
+
+    def _pan_scrollbars(self):
+        return self._pan_hbar, self._pan_vbar
+
+    def set_ctrl_pan_cursor(self, ctrl_held: bool) -> None:
+        """Cross for selection, open hand while Ctrl is held, closed while dragging."""
+        if self._panning:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif ctrl_held and not self._dragging:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        elif not self._dragging:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _begin_pan(self, e) -> None:
+        self._panning = True
+        self._pan_start = e.globalPosition().toPoint()
+        hbar, vbar = self._pan_scrollbars()
+        self._pan_h0 = hbar.value() if hbar is not None else 0
+        self._pan_v0 = vbar.value() if vbar is not None else 0
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    def _apply_pan(self, e) -> None:
+        delta = e.globalPosition().toPoint() - self._pan_start
+        hbar, vbar = self._pan_scrollbars()
+        # Content follows the hand: drag right -> scroll position decreases.
+        if hbar is not None:
+            hbar.setValue(self._pan_h0 - delta.x())
+        if vbar is not None:
+            vbar.setValue(self._pan_v0 - delta.y())
 
     def _cancel_drag(self) -> None:
         self._drag_cancelled = True
@@ -109,6 +146,12 @@ class PageLabel(QLabel):
             self._band.hide()
 
     def mousePressEvent(self, e):
+        if (e.button() == Qt.MouseButton.LeftButton
+                and e.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            # Hand tool: Ctrl+drag moves the page instead of selecting text.
+            self._begin_pan(e)
+            e.accept()
+            return
         if e.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
             self._drag_cancelled = False
@@ -127,6 +170,14 @@ class PageLabel(QLabel):
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
+        if self._panning:
+            self._apply_pan(e)
+            e.accept()
+            return
+        if not self._dragging:
+            # Hover feedback: hand while Ctrl is held, cross otherwise.
+            self.set_ctrl_pan_cursor(
+                bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier))
         # Belt-and-suspenders for the chord when the right press was consumed
         # elsewhere: both buttons held while dragging cancels the selection.
         if ((e.buttons() & Qt.MouseButton.LeftButton)
@@ -138,6 +189,11 @@ class PageLabel(QLabel):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton and self._panning:
+            self._panning = False
+            # Ctrl may still be held after release: keep the open hand.
+            self.set_ctrl_pan_cursor(
+                bool(e.modifiers() & Qt.KeyboardModifier.ControlModifier))
         if e.button() == Qt.MouseButton.LeftButton and self._dragging:
             cancelled = self._drag_cancelled
             self._dragging = False
@@ -302,13 +358,35 @@ class ContinuousReader(QScrollArea):
         self.verticalScrollBar().valueChanged.connect(self._update_current)
         # Wheel events go to the viewport, not the scroll area: filter them there.
         self.viewport().installEventFilter(self)
+        # Bare Ctrl press/release must also refresh the page cursor while the
+        # mouse is stationary; key events otherwise go to the focused widget.
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
 
     def eventFilter(self, obj, e) -> bool:
         if obj is self.viewport() and e.type() == QEvent.Type.Wheel:
             if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
                 self.zoomStep.emit(1 if e.angleDelta().y() > 0 else -1)
                 return True
+        etype = e.type()
+        if etype == QEvent.Type.KeyPress and e.key() == Qt.Key.Key_Control:
+            self._refresh_hovered_page_cursor(True)
+        elif etype == QEvent.Type.KeyRelease and e.key() == Qt.Key.Key_Control:
+            self._refresh_hovered_page_cursor(False)
+        elif etype == QEvent.Type.WindowDeactivate:
+            self._refresh_hovered_page_cursor(False)
         return super().eventFilter(obj, e)
+
+    def _refresh_hovered_page_cursor(self, ctrl_held: bool) -> None:
+        """Update only the page label currently under the mouse cursor."""
+        if not self.isVisible():
+            return
+        widget = QApplication.widgetAt(QCursor.pos())
+        while widget is not None and not isinstance(widget, PageLabel):
+            widget = widget.parentWidget()
+        if widget is not None and widget in self._labels:
+            widget.set_ctrl_pan_cursor(ctrl_held)
 
     def wheelEvent(self, e) -> None:
         if e.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -332,6 +410,8 @@ class ContinuousReader(QScrollArea):
             lbl = PageLabel(i)
             lbl.setFixedSize(int(w * self._zoom), int(h * self._zoom))
             lbl.setText(f"Page {i + 1} …")
+            lbl._pan_hbar = self.horizontalScrollBar()
+            lbl._pan_vbar = self.verticalScrollBar()
             lbl.selected.connect(self.pageSelected)
             lbl.contextRequested.connect(self.pageContextRequested)
             self._layout.addWidget(lbl, alignment=Qt.AlignmentFlag.AlignHCenter)
