@@ -4995,7 +4995,9 @@ def main():
         log.info(
             "Another CapioReader is running; forwarded %d document(s); exiting.",
             len(documents))
-        return
+        # Leave immediately: this short-lived forwarder must never linger as
+        # an extra background CapioReader process.
+        os._exit(0)
     else:
         instance.start_primary()
 
@@ -5047,7 +5049,25 @@ def main():
     threading.Thread(target=_warm_tts, daemon=True).start()
     log.info("Capio started (frozen=%s)", getattr(sys, "frozen", False))
     log.info("Speech code fingerprint: %s", _speech_code_fingerprint())
-    sys.exit(app.exec())
+    exit_code = app.exec()
+
+    # The main window is now closed and closeEvent has saved the session and
+    # closed every document. Qt/PySide teardown can otherwise hang on parked
+    # render QThreads, or leave spawned PDF helper processes behind with no
+    # visible window (the "Capio stays in the background after closing"
+    # report). Reap multiprocessing helpers, then leave the process at once.
+    try:
+        import multiprocessing
+
+        for child in multiprocessing.active_children():
+            try:
+                child.terminate()
+                child.join(timeout=1)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    os._exit(int(exit_code) if isinstance(exit_code, int) else 0)
 
 
 if __name__ == "__main__":
