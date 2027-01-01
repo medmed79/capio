@@ -2236,14 +2236,19 @@ class MainWindow(QMainWindow):
 
     def _launch_replacement_process(self) -> None:
         if getattr(sys, "frozen", False):
-            command = [sys.executable]
+            command = [sys.executable, "--capio-replacement"]
         else:
             interpreter = (
                 VENV_PYTHONW
                 if os.name == "nt" and VENV_PYTHONW.is_file()
                 else Path(sys.executable)
             )
-            command = [str(interpreter), str(APP_DIR / "main.py")]
+            # Keep main.py as the final argument (launcher/tests rely on it);
+            # the flag tells the new process to take over the instance pipe.
+            command = [
+                str(interpreter), "--capio-replacement",
+                str(APP_DIR / "main.py"),
+            ]
         options = {"cwd": str(APP_DIR), "close_fds": True}
         if os.name == "nt":
             options["creationflags"] = (
@@ -4881,6 +4886,29 @@ def _speech_code_fingerprint() -> str:
     return " ".join(parts)
 
 
+def _raise_reader_window(window) -> None:
+    """Restore/unminimize and focus an already-running reader window."""
+    try:
+        window.showNormal()
+        window.show()
+        window.raise_()
+        window.activateWindow()
+    except RuntimeError:
+        return
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            hwnd = int(window.winId())
+            SW_RESTORE = 9
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            # Qt's activateWindow already made a best effort.
+            pass
+
+
 def main():
     log = setup_logging()
 
@@ -4927,6 +4955,50 @@ def main():
     app.setApplicationVersion(APP_VERSION)
     apply_window_icon(app, ICON_READER)
     log.info("Capio V%s reader; app directory: %s", APP_VERSION, APP_DIR)
+
+    documents = [
+        argument for argument in sys.argv[1:]
+        if Path(argument).suffix.lower() in SUPPORTED_EXTENSIONS
+        and Path(argument).exists()
+    ]
+
+    # Single instance: a later launch (double-clicked PDF or a hand-off from
+    # the floating translator) forwards its documents to the already-open
+    # reader as tabs and exits, instead of opening another Capio window.
+    from single_instance import SingleInstance, server_name
+
+    instance_name = server_name("CapioReader")
+    is_replacement = "--capio-replacement" in sys.argv
+    window_holder: dict = {"window": None}
+    pending_remote_paths: list[str] = []
+
+    def _handle_remote_paths(paths):
+        win = window_holder["window"]
+        if win is None:
+            # IPC can only be delivered once the event loop runs, by which
+            # time the window exists; keep this as a defensive buffer.
+            pending_remote_paths.extend(paths or [])
+            return
+        if paths:
+            win.open_paths(paths)
+        _raise_reader_window(win)
+
+    instance = SingleInstance(instance_name, _handle_remote_paths)
+    if is_replacement:
+        # App-restart hand-off: the old process may still own the pipe.
+        instance.start_primary(wait_for_takeover=True)
+    elif instance.is_another_running():
+        try:
+            SingleInstance.send_paths(instance_name, documents)
+        except Exception:
+            log.exception("Could not forward documents to running Capio")
+        log.info(
+            "Another CapioReader is running; forwarded %d document(s); exiting.",
+            len(documents))
+        return
+    else:
+        instance.start_primary()
+
     from popup.speech_temp import (
         prime_audio_output, start_speech_cleanup, stop_speech_cleanup,
     )
@@ -4946,12 +5018,14 @@ def main():
         # Without this a packaged build exits with no visible reason at all.
         log.exception("MainWindow failed to start")
         raise
-    documents = [
-        argument for argument in sys.argv[1:]
-        if Path(argument).suffix.lower() in SUPPORTED_EXTENSIONS
-    ]
+    window_holder["window"] = win
+    if pending_remote_paths:
+        QTimer.singleShot(
+            0,
+            lambda paths=list(pending_remote_paths): _handle_remote_paths(paths),
+        )
     if documents:
-        win.open_paths([p for p in documents if Path(p).exists()])
+        win.open_paths(documents)
     win.show()
     win.raise_()
     win.activateWindow()
