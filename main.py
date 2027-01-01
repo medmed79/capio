@@ -953,18 +953,6 @@ class MainWindow(QMainWindow):
         self.zoom_combo.lineEdit().returnPressed.connect(self._on_zoom_chosen)
         self.zoom_combo.hide()
 
-        # Toolbar playback-volume control (also drives the Chat player).
-        set_playback_volume(playback_volume_fraction(self.settings))
-        from ui.volume_control import VolumeToolButton
-        self.volume_button = VolumeToolButton(
-            int(self.settings.get("speech_volume", 100)), self)
-        self.volume_button.volumeChanged.connect(self._on_volume_changed)
-        bar.addWidget(self.volume_button)
-        self._volume_save_timer = QTimer(self)
-        self._volume_save_timer.setSingleShot(True)
-        self._volume_save_timer.setInterval(400)
-        self._volume_save_timer.timeout.connect(self._save_volume_setting)
-
         self.fit_button = QToolButton(self)
         self.fit_button.setText("⛶  Fit")
         self.fit_button.setToolTip("Choose a page fitting and zoom mode")
@@ -1012,11 +1000,17 @@ class MainWindow(QMainWindow):
         self.thumbs_action.setChecked(bool(self.settings.get("thumbs_visible", False)))
         self.thumbs_action.toggled.connect(self._toggle_thumbs)
         bar.addAction(self.thumbs_action)
-        bar.addSeparator()
 
-        # Page navigation grouped between Pages and the language menus.
-        add_action("◀", self.prev_page, "Previous page")
-        add_action("▶", self.next_page, "Next page")
+        # Image / OCR selection mode sits with the Pages control.
+        self.selection_mode_button = QToolButton(self)
+        self.selection_mode_button.setObjectName("selectionModeButton")
+        self.selection_mode_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.selection_mode_button.setFixedWidth(72)
+        self.selection_mode_button.clicked.connect(
+            self._toggle_selection_mode)
+        bar.addWidget(self.selection_mode_button)
+        self._sync_selection_mode_button()
         bar.addSeparator()
 
         # From/To language menus for translations shown in Chat too. They
@@ -1031,7 +1025,6 @@ class MainWindow(QMainWindow):
         bar.addSeparator()
 
         add_action("⚙  Settings", self.open_settings, "API keys and options")
-        bar.addSeparator()
 
         self.engine_label = QLabel()
         self.engine_label.setObjectName("engineStatus")
@@ -1055,17 +1048,24 @@ class MainWindow(QMainWindow):
         self.theme_button.setMenu(self.theme_menu)
         self._sync_theme_button(self.settings.get("theme", "Dark Slate"))
         bar.addWidget(self.theme_button)
+
+        # Playback volume, then page navigation: grouped after appearance.
+        set_playback_volume(playback_volume_fraction(self.settings))
+        from ui.volume_control import VolumeToolButton
+        self.volume_button = VolumeToolButton(
+            int(self.settings.get("speech_volume", 100)), self)
+        self.volume_button.volumeChanged.connect(self._on_volume_changed)
+        bar.addWidget(self.volume_button)
+        self._volume_save_timer = QTimer(self)
+        self._volume_save_timer.setSingleShot(True)
+        self._volume_save_timer.setInterval(400)
+        self._volume_save_timer.timeout.connect(self._save_volume_setting)
         bar.addSeparator()
 
-        self.selection_mode_button = QToolButton(self)
-        self.selection_mode_button.setObjectName("selectionModeButton")
-        self.selection_mode_button.setToolButtonStyle(
-            Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self.selection_mode_button.setFixedWidth(72)
-        self.selection_mode_button.clicked.connect(
-            self._toggle_selection_mode)
-        bar.addWidget(self.selection_mode_button)
-        self._sync_selection_mode_button()
+        add_action("◀", self.prev_page, "Previous page")
+        add_action("▶", self.next_page, "Next page")
+        bar.addSeparator()
+
         self.chat_button = QToolButton(self)
         self.chat_button.setObjectName("mainChatButton")
         self.chat_button.setToolButtonStyle(

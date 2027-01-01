@@ -43,41 +43,53 @@ class TestToolbarLanguageButtons(unittest.TestCase):
         self.assertEqual(win.source_language_btn.text(), "From: English")
         self.assertEqual(win.settings["source_language"], "en")
 
-    def test_page_navigation_sits_between_pages_and_language_menus(self):
+    def test_toolbar_controls_follow_the_requested_order(self):
         from PySide6.QtWidgets import QToolBar
 
         toolbar = self.window.findChild(QToolBar)
         self.assertIsNotNone(toolbar)
-        tokens = []
+
+        keys = []
         for action in toolbar.actions():
             if action.isSeparator():
                 continue
-            label = action.text()
-            if not label:
-                widget = toolbar.widgetForAction(action)
-                label = (
-                    getattr(widget, "text", lambda: "")()
-                    or getattr(widget, "objectName", lambda: "")()
-                )
-            tokens.append(label)
+            parts = [action.text() or ""]
+            widget = toolbar.widgetForAction(action)
+            if widget is not None:
+                parts.append(widget.objectName() or "")
+                text = getattr(widget, "text", None)
+                if callable(text):
+                    parts.append(text() or "")
+            keys.append(" ".join(part for part in parts if part))
 
-        def index_containing(needle):
-            for i, token in enumerate(tokens):
-                if needle in token:
+        def index_of(needle):
+            for i, key in enumerate(keys):
+                if needle in key:
                     return i
-            self.fail(f"No toolbar control containing {needle!r}: {tokens}")
+            self.fail(f"No toolbar control matching {needle!r} in {keys}")
 
-        pages = index_containing("Pages")
-        previous = index_containing("◀")
-        following = index_containing("▶")
-        source = index_containing("From:")
-        target = index_containing("To:")
-        settings = index_containing("Settings")
-        self.assertLess(pages, previous)
-        self.assertLess(previous, following)
-        self.assertLess(following, source)
-        self.assertLess(source, target)
-        self.assertLess(target, settings)
+        # The exact relative order requested for the reader toolbar.
+        expected = [
+            "fileMenuButton",   # File
+            "Open",
+            "−",                # zoom out
+            "+",                # zoom in
+            "Fit",
+            "Pages",
+            "selectionModeButton",  # Image / OCR mode
+            "From:",
+            "To:",
+            "Settings",
+            "themeButton",      # Themes
+            "mainVolumeButton",  # playback volume
+            "◀",                # previous page
+            "▶",                # next page
+            "mainChatButton",   # Chat
+            "chatTranslationButton",  # Chat Tr.
+        ]
+        indices = [index_of(token) for token in expected]
+        self.assertEqual(len(set(indices)), len(indices), keys)
+        self.assertEqual(indices, sorted(indices), keys)
 
 
 if __name__ == "__main__":
