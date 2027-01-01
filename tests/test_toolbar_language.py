@@ -91,6 +91,26 @@ class TestToolbarLanguageButtons(unittest.TestCase):
         self.assertEqual(len(set(indices)), len(indices), keys)
         self.assertEqual(indices, sorted(indices), keys)
 
+    def test_tabs_have_a_fixed_uniform_width_and_elide(self):
+        from PySide6.QtCore import Qt
+
+        win = self.window
+        bar = win.tabs.tabBar()
+
+        # Long titles must not grow the tab: the width is a fixed constant.
+        self.assertEqual(
+            win._uniform_tab_width_value(), MainWindow.TAB_FIXED_WIDTH)
+        self.assertEqual(MainWindow.TAB_FIXED_WIDTH, 240)
+
+        win._apply_uniform_tab_width()
+        style = win.tabs.styleSheet()
+        self.assertIn("width: 240px", style)
+        self.assertIn("max-width: 240px", style)
+
+        # Text is elided and tabs never expand to fill the bar.
+        self.assertEqual(bar.elideMode(), Qt.TextElideMode.ElideRight)
+        self.assertFalse(bar.expanding())
+
 
 if __name__ == "__main__":
     unittest.main()

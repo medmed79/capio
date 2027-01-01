@@ -1201,6 +1201,12 @@ class MainWindow(QMainWindow):
         self.tabs.setTabsClosable(True)
         self.tabs.setMovable(True)
         self.tabs.setDocumentMode(True)
+        # Fixed-width tabs: elide long titles instead of stretching, keep the
+        # bar compact with scroll buttons when many books are open.
+        _tab_bar = self.tabs.tabBar()
+        _tab_bar.setElideMode(Qt.TextElideMode.ElideRight)
+        _tab_bar.setUsesScrollButtons(True)
+        _tab_bar.setExpanding(False)
         self.tabs.tabCloseRequested.connect(self._close_tab)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.tabBar().tabMoved.connect(lambda _s, _t: self._save_session_soon())
@@ -1910,32 +1916,25 @@ class MainWindow(QMainWindow):
             ):
                 button.set_dot_color(color)
 
-    def _uniform_tab_width_value(self) -> int:
-        """One eighth shorter than the widest tab's natural width.
+    #: Every reader tab shares this fixed width (px). Long book titles are
+    #: elided inside the tab instead of stretching the whole tab bar; the full
+    #: path stays available in the tab tooltip.
+    TAB_FIXED_WIDTH = 240
 
-        Natural widths are measured with our own width rule temporarily
-        removed (restored in the same call), so repeated calls cannot
-        compound the reduction.
-        """
-        if self.tabs.count() == 0:
-            return 120
-        current = self.tabs.styleSheet()
-        had_rule = "QTabBar::tab" in current
-        if had_rule:
-            self.tabs.setStyleSheet("")
-        try:
-            widths = [
-                self.tabs.tabBar().tabSizeHint(index).width()
-                for index in range(self.tabs.count())
-            ]
-        finally:
-            if had_rule:
-                self.tabs.setStyleSheet(current)
-        return max(120, int(max(widths, default=120) * 7 / 8))
+    def _uniform_tab_width_value(self) -> int:
+        # A single constant keeps ALL tabs exactly the same length regardless
+        # of how long a filename/title is. The previous "shrink the widest
+        # natural tab" rule still scaled with an exceptionally long title and
+        # produced an oversized tab (the reported issue).
+        return self.TAB_FIXED_WIDTH
 
     def _apply_uniform_tab_width(self) -> None:
         width = self._uniform_tab_width_value()
-        rule = f"QTabBar::tab {{ width: {width}px; }}"
+        rule = (
+            "QTabBar::tab {{"
+            f" width: {width}px; min-width: {width}px; max-width: {width}px;"
+            " }}"
+        )
         current = self.tabs.styleSheet()
         if "QTabWidget::pane" in current:
             base = current.split("QTabBar::tab")[0].rstrip()
@@ -3781,7 +3780,10 @@ class MainWindow(QMainWindow):
             pane_style = (
                 "QTabWidget::pane { "
                 f"background-color: {tab_canvas}; border: none; }}"
-                f"QTabBar::tab {{ width: {self._uniform_tab_width_value()}px; }}"
+                "QTabBar::tab { "
+                f"width: {self._uniform_tab_width_value()}px;"
+                f" min-width: {self._uniform_tab_width_value()}px;"
+                f" max-width: {self._uniform_tab_width_value()}px; }}"
             )
             if tabs.styleSheet() != pane_style:
                 tabs.setStyleSheet(pane_style)
