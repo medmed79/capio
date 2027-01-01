@@ -568,7 +568,7 @@ class _FixedWidthTabBar(QTabBar):
     right-elided by the bar; the full path is in the tab tooltip.
     """
 
-    def __init__(self, fixed_width: int = 240, parent=None):
+    def __init__(self, fixed_width: int = 360, parent=None):
         super().__init__(parent)
         self._fixed_width = int(fixed_width)
         self.setElideMode(Qt.TextElideMode.ElideRight)
@@ -1943,7 +1943,7 @@ class MainWindow(QMainWindow):
     #: Every reader tab shares this fixed width (px). Long book titles are
     #: elided inside the tab instead of stretching the whole tab bar; the full
     #: path stays available in the tab tooltip.
-    TAB_FIXED_WIDTH = 240
+    TAB_FIXED_WIDTH = 360
 
     def _uniform_tab_width_value(self) -> int:
         # A single constant keeps ALL tabs exactly the same length regardless

@@ -100,12 +100,12 @@ class TestToolbarLanguageButtons(unittest.TestCase):
         # Long titles must not grow the tab: the width is a fixed constant.
         self.assertEqual(
             win._uniform_tab_width_value(), MainWindow.TAB_FIXED_WIDTH)
-        self.assertEqual(MainWindow.TAB_FIXED_WIDTH, 240)
+        self.assertEqual(MainWindow.TAB_FIXED_WIDTH, 360)
 
         win._apply_uniform_tab_width()
         style = win.tabs.styleSheet()
-        self.assertIn("width: 240px", style)
-        self.assertIn("max-width: 240px", style)
+        self.assertIn("width: 360px", style)
+        self.assertIn("max-width: 360px", style)
 
         # Text is elided and tabs never expand to fill the bar.
         self.assertEqual(bar.elideMode(), Qt.TextElideMode.ElideRight)
