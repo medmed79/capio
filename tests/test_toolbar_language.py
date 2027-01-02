@@ -82,6 +82,7 @@ class TestToolbarLanguageButtons(unittest.TestCase):
             "Settings",
             "themeButton",      # Themes
             "mainVolumeButton",  # playback volume
+            "mainVoiceButton",   # Chat reading voice (♫)
             "◀",                # previous page
             "▶",                # next page
             "mainChatButton",   # Chat

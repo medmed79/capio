@@ -13,28 +13,20 @@ translate selected text and images elsewhere on your screen.
 
 <table>
   <tr>
-    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20214850.png" alt="Capio typesetting mathematics in the Chat panel beside the original page" width="100%"></td>
-    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20215032.png" alt="Capio translating a book passage into Russian" width="100%"></td>
+    <td width="50%"><a href="01.png"><img src="01.png" alt="Capio typesetting mathematics in the Chat panel" width="100%"></a><br><sub>LaTeX mathematics typeset in the Chat panel — English → French.</sub></td>
+    <td width="50%"><a href="02.png"><img src="02.png" alt="English non-fiction book translated into Chinese in Capio Chat" width="100%"></a><br><sub>English non-fiction translated into Chinese beside the original page.</sub></td>
   </tr>
   <tr>
-    <td align="center"><sub>Typeset mathematics in the Chat panel, beside the original page.</sub></td>
-    <td align="center"><sub>Read the Russian translation beside the original page.</sub></td>
+    <td><a href="03.png"><img src="03.png" alt="Python code blocks rendered in the Capio Chat panel" width="100%"></a><br><sub>Code samples and technical prose rendered in the Chat panel.</sub></td>
+    <td><a href="04.png"><img src="04.png" alt="Arabic book translated into English with right-to-left layout" width="100%"></a><br><sub>Arabic book translated into English, with correct RTL layout.</sub></td>
   </tr>
   <tr>
-    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20215839.png" alt="Capio translating a Russian harmony textbook into English" width="100%"></td>
-    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20220022.png" alt="Capio rendering code blocks in the Chat panel" width="100%"></td>
+    <td><a href="05.png"><img src="05.png" alt="Russian harmony textbook translated into Spanish" width="100%"></a><br><sub>Russian harmony textbook translated into Spanish.</sub></td>
+    <td><a href="06.png"><img src="06.png" alt="Italian harmony with music notation translated into Hindi" width="100%"></a><br><sub>Italian harmony with music notation, translated into Hindi.</sub></td>
   </tr>
   <tr>
-    <td align="center"><sub>Read an English translation of a Russian harmony textbook.</sub></td>
-    <td align="center"><sub>Code blocks rendered in the Chat panel.</sub></td>
-  </tr>
-  <tr>
-    <td><img src="Capture%20d%E2%80%99%C3%A9cran%202026-12-28%20220109.png" alt="Capio translation window for a selected page passage" width="100%"></td>
-    <td></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>The translation window for a selected passage.</sub></td>
-    <td></td>
+    <td><a href="07.png"><img src="07.png" alt="Music-theory prose translated into Chinese" width="100%"></a><br><sub>Music-theory prose (Modulation) translated into Chinese.</sub></td>
+    <td><a href="08.png"><img src="08.png" alt="Classical Chinese calligraphy translated into English" width="100%"></a><br><sub>Classical Chinese calligraphy translated into English.</sub></td>
   </tr>
 </table>
 

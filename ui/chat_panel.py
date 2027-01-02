@@ -3037,6 +3037,26 @@ class ChatPanel(QWidget):
     def stop_speech(self) -> None:
         self._stop_speech()
 
+    def reset_speech_for_voice_change(self) -> None:
+        """Drop the current/resumable read after the user picks another voice.
+
+        The voice is read fresh for every synthesis and the disk cache is
+        keyed by it, but Stop keeps a resume word and the previous session's
+        segments/player state, so a quick Stop -> Read aloud could continue
+        the prepared old-voice read. A full stop plus clearing the resume
+        bookmark and session text makes the next Read aloud start a new
+        synthesis in the newly selected voice. Safe to call when idle.
+        """
+        self._stop_speech()
+        # _stop_speech captures a resume position; discard it deliberately so
+        # the next Read starts a fresh message with the new voice.
+        self._speech_resume_position = None
+        self._speech_resume_message_start = None
+        self._speech_text = ""
+        self._speech_index = 0
+        self._speech_paused = False
+        self._sync_speech_controls()
+
     def shutdown(self) -> None:
         """Stop playback and ask every owned worker, including superseded ones, to stop."""
         from PySide6.QtCore import QThread

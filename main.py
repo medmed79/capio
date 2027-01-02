@@ -788,6 +788,116 @@ class _ChatDockWidget(QDockWidget):
         )
 
 
+def elide_leading_words(text, max_width, measure, ellipsis="…"):
+    """Shorten a header name on whole-word boundaries.
+
+    Leading words are kept for as long as they fit together with an
+    ellipsis; a long unbroken token (such as
+    ``models/gemini-...-preview``) is dropped whole instead of being cut
+    mid-token. When even the first word does not fit, fall back to
+    character elision. ``measure`` is a width callable so the rule stays
+    unit-testable without a real widget.
+    """
+    text = (text or "").strip()
+    if not text or max_width <= 0:
+        return ""
+    if measure(text) <= max_width:
+        return text
+    ellipsis_width = measure(ellipsis)
+    if max_width <= ellipsis_width:
+        return ""
+    words = text.split()
+    kept: list[str] = []
+    for word in words:
+        candidate = " ".join([*kept, word])
+        if measure(candidate) + ellipsis_width <= max_width:
+            kept.append(word)
+        else:
+            break
+    if kept:
+        return " ".join(kept) + ellipsis
+    output = ""
+    for char in text:
+        if measure(output + char) + ellipsis_width > max_width:
+            break
+        output += char
+    return output + ellipsis if output else ellipsis
+
+
+class _LeadingElidedLabel(QLabel):
+    """Right-aligned header label whose minimum width is zero.
+
+    A plain QLabel reports its full text width as its minimum size hint,
+    which forced the Chat dock title bar (and therefore the dock itself)
+    to stay as wide as the longest model id, leaving no room to move the
+    translation window to the right. This label elides its stored full
+    text on word boundaries and reports a zero minimum width. The trailing
+    status (thinking level / timing) lives in a separate label that is
+    never compressed.
+    """
+
+    elisionChanged = Signal(bool)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._full_text = ""
+        self._elided = False
+        self.setWordWrap(False)
+        self.setMinimumWidth(0)
+        policy = self.sizePolicy()
+        policy.setHorizontalPolicy(QSizePolicy.Policy.Expanding)
+        policy.setVerticalPolicy(QSizePolicy.Policy.Fixed)
+        self.setSizePolicy(policy)
+        self.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def set_full_text(self, text: str) -> None:
+        self._full_text = text or ""
+        self._recompute()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._recompute()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._recompute()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:
+            self._recompute()
+
+    def is_elided(self) -> bool:
+        return self._elided
+
+    def _set_elided(self, value: bool) -> None:
+        if value != self._elided:
+            self._elided = value
+            self.elisionChanged.emit(value)
+
+    def _recompute(self) -> None:
+        text = self._full_text
+        if not text:
+            if self.text():
+                self.setText("")
+            self._set_elided(False)
+            return
+        available = self.contentsRect().width()
+        elided = elide_leading_words(
+            text, max(0, available), self.fontMetrics().horizontalAdvance)
+        if elided != self.text():
+            self.setText(elided)
+        self._set_elided(elided != text)
+
+
 def _next_page_prefetch_enabled(settings, automatic_popup) -> bool:
     """Whether to prepare the next page while the current one is read.
 
@@ -859,6 +969,7 @@ class MainWindow(QMainWindow):
         self._chat_close_button: QToolButton | None = None
         self._chat_page_label: QLabel | None = None
         self._chat_last_seconds: float | None = None
+        self._chat_status_text = ""
         self.popups: list[TranslatePopup] = []
         # Checkable menu actions behind the main-toolbar From/To language
         # buttons; the hidden source/target combos remain the state model.
@@ -1087,6 +1198,16 @@ class MainWindow(QMainWindow):
         self._volume_save_timer.setSingleShot(True)
         self._volume_save_timer.setInterval(400)
         self._volume_save_timer.timeout.connect(self._save_volume_setting)
+
+        # Compact ♫ voice picker for Chat Read-aloud, matching the popup's
+        # voice button and the ◀/▶ button size. Audio controls stay grouped
+        # before the page-navigation separator.
+        from ui.voice_menu import VoiceMenuButton
+        self.voice_button = VoiceMenuButton(lambda: self.settings, self)
+        self.voice_button.voiceSelected.connect(
+            self._on_main_voice_selected)
+        bar.addWidget(self.voice_button)
+
         bar.addSeparator()
 
         add_action("◀", self.prev_page, "Previous page")
@@ -2597,6 +2718,36 @@ class MainWindow(QMainWindow):
                 output.setVolume(fraction)
             except RuntimeError:
                 pass
+
+    def _on_main_voice_selected(self, voice: str, display_name: str) -> None:
+        """Persist the toolbar voice and keep open translation popups in sync.
+
+        The Chat panel reads ``speech_voice`` fresh for every Read-aloud, so no
+        worker restart is needed here; the next playback uses the new voice.
+        """
+        self.settings["speech_voice"] = voice
+        try:
+            save(self.settings)
+        except (OSError, TypeError, ValueError):
+            logging.exception("Could not save the reading voice")
+        # Make the Chat panel drop any old-voice/resumable session so the next
+        # Read aloud synthesises with the newly chosen voice.
+        chat_panel = getattr(self, "_chat_panel", None)
+        if chat_panel is not None:
+            try:
+                chat_panel.reset_speech_for_voice_change()
+            except RuntimeError:
+                pass  # panel's C++ object was already deleted
+        for popup in list(getattr(self, "popups", []) or []):
+            try:
+                popup._speech_voice = voice
+                voice_button = getattr(popup, "voice_btn", None)
+                if voice_button is not None:
+                    voice_button.setToolTip(f"Voice: {display_name}")
+                for action in getattr(popup, "_voice_actions", []) or []:
+                    action.setChecked(action.data() == voice)
+            except RuntimeError:
+                pass  # popup was closed and its C++ object deleted
 
     def zoom_in(self):
         book = self.current_book()
@@ -4196,11 +4347,25 @@ class MainWindow(QMainWindow):
                 "Current page / pages in this book")
             self._chat_page_label.setVisible(False)
             title_layout.addWidget(self._chat_page_label)
-            self._chat_model_label = QLabel("", self._chat_title_bar)
+            self._chat_model_label = _LeadingElidedLabel(
+                self._chat_title_bar)
             self._chat_model_label.setObjectName("chatDockModelLabel")
-            self._chat_model_label.setAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             title_layout.addWidget(self._chat_model_label, 1)
+            # The "· low · 7.5s" tail is a separate, non-compressible label so
+            # the model name can elide while level and timing stay visible.
+            self._chat_model_meta_label = QLabel("", self._chat_title_bar)
+            self._chat_model_meta_label.setObjectName(
+                "chatDockModelMetaLabel")
+            self._chat_model_meta_label.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            meta_policy = self._chat_model_meta_label.sizePolicy()
+            meta_policy.setHorizontalPolicy(QSizePolicy.Policy.Maximum)
+            meta_policy.setVerticalPolicy(QSizePolicy.Policy.Fixed)
+            self._chat_model_meta_label.setSizePolicy(meta_policy)
+            self._chat_model_meta_label.setVisible(False)
+            title_layout.addWidget(self._chat_model_meta_label)
+            self._chat_model_label.elisionChanged.connect(
+                self._on_chat_name_elision_changed)
             self._chat_close_button = QToolButton(self._chat_title_bar)
             self._chat_close_button.setObjectName("chatDockCloseButton")
             self._chat_close_button.setText("×")
@@ -4325,20 +4490,53 @@ class MainWindow(QMainWindow):
         from translators import registry
         model = resolve_model(self.settings)
         try:
-            text = registry.custom_provider_label(model, self.settings)
+            name = registry.custom_provider_label(model, self.settings)
         except Exception:
-            text = model
+            name = model
         level = str(self.settings.get("thinking_level", "") or "").strip()
-        if level:
-            text = f"{text} · {level}"
         # Same tail the translation popup shows under its badge
         # ("gemini-3.5-flash-lite · 8.8s"): how long the last
         # translation / chat reply actually took.
-        seconds = getattr(self, "_chat_last_seconds", None)
-        if seconds:
-            text = f"{text} · {seconds:.1f}s"
-        label.setText(text)
-        label.setToolTip(text)
+        seconds_value = getattr(self, "_chat_last_seconds", None)
+        seconds_text = ""
+        try:
+            if seconds_value:
+                seconds_text = f"{float(seconds_value):.1f}s"
+        except (TypeError, ValueError):
+            seconds_text = ""
+        status = " · ".join(
+            part for part in (level, seconds_text) if part)
+        self._chat_status_text = status
+        full_text = f"{name} · {status}" if status else name
+        label.setToolTip(full_text)
+        # set_full_text() recomputes and may emit elisionChanged, which
+        # refreshes the meta separator; refresh once more for the unchanged
+        # case and to attach the full tooltip.
+        label.set_full_text(name)
+        self._refresh_chat_meta(full_text)
+
+    def _on_chat_name_elision_changed(self, _elided: bool) -> None:
+        self._refresh_chat_meta()
+
+    def _refresh_chat_meta(self, full_text: str | None = None) -> None:
+        """Keep level/timing visible; swap the separator when name elides."""
+        meta_label = getattr(self, "_chat_model_meta_label", None)
+        if meta_label is None:
+            return
+        status = getattr(self, "_chat_status_text", "") or ""
+        name_label = getattr(self, "_chat_model_label", None)
+        elided = bool(
+            name_label is not None and name_label.is_elided())
+        # While the name is truncated its ellipsis is the separator, so the
+        # status follows after the layout gap; the full-width state keeps the
+        # original " · " separator.
+        meta_text = status if elided else (
+            f" · {status}" if status else "")
+        if meta_label.text() != meta_text:
+            meta_label.setText(meta_text)
+        meta_label.setVisible(bool(status))
+        if full_text is not None:
+            meta_label.setToolTip(full_text)
 
     def _on_chat_duration(self, seconds: float) -> None:
         try:
@@ -4384,6 +4582,13 @@ class MainWindow(QMainWindow):
                 "background: transparent; border: none;")
             if model_label.styleSheet() != model_label_style:
                 model_label.setStyleSheet(model_label_style)
+        meta_label = getattr(self, "_chat_model_meta_label", None)
+        if meta_label is not None:
+            meta_label_style = (
+                f"color: {colors['muted']}; font-size: 13px; "
+                "background: transparent; border: none;")
+            if meta_label.styleSheet() != meta_label_style:
+                meta_label.setStyleSheet(meta_label_style)
         page_label = self._chat_title_bar.findChild(
             QLabel, "chatDockPageLabel")
         if page_label is not None:

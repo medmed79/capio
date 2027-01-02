@@ -21,6 +21,8 @@ __pycache__/
 !/Capio-Preview-Floating-Translator.png
 !/Capio-Preview-Floating-Translator-Article.png
 !/Capture d’écran 2026-*.png
+# Numbered screenshot gallery referenced by the README (01.png .. 99.png)
+!/[0-9][0-9].png
 runtests_report.txt
 solo_report.txt
 solo.txt
